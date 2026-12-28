@@ -10,4 +10,5 @@ path = "src/main.rs"
 [dependencies]
 stepcore-abi = { path = "../stepcore-abi" }
 stepcore-rt = { path = "../stepcore-rt" }
+stepcore-gfx = { path = "../stepcore-gfx" }
 stepcore-wasm = { path = "../stepcore-wasm" }

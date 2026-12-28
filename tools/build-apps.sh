@@ -58,6 +58,28 @@ echo "[build] game2048 (posix, libc shim)"
   "$ROOT/sdk/libc-shim/shim.c" \
   "$ROOT/apps/game2048/vendor/2048.c"
 
+echo "[build] breakout (step-core, gfx2d)"
+"$CC" "${COMMON[@]}" \
+  -I "$ROOT/sdk/step-sdk" \
+  -I "$ROOT/sdk/gfx2d" \
+  -Wl,--export=step \
+  -Wl,--export=sc_in_buf \
+  -Wl,--export=sc_state_buf \
+  -Wl,--max-memory=8388608 \
+  -o "$OUT/breakout.wasm" \
+  "$ROOT/apps/breakout/breakout.c"
+
+echo "[build] mandel (step-core, gfx2d)"
+"$CC" "${COMMON[@]}" \
+  -I "$ROOT/sdk/step-sdk" \
+  -I "$ROOT/sdk/gfx2d" \
+  -Wl,--export=step \
+  -Wl,--export=sc_in_buf \
+  -Wl,--export=sc_state_buf \
+  -Wl,--max-memory=8388608 \
+  -o "$OUT/mandel.wasm" \
+  "$ROOT/apps/mandel/mandel.c"
+
 # Manifests (docs/ABI.md section 5). Unknown fields are rejected by the host,
 # so only the normative field set is emitted.
 cat > "$OUT/hello-step.manifest.json" <<'EOF'
@@ -105,13 +127,45 @@ cat > "$OUT/game2048.manifest.json" <<'EOF'
 }
 EOF
 
-# Hard check: hello-step imports nothing; posix apps import only sc.sys.
+cat > "$OUT/breakout.manifest.json" <<'EOF'
+{
+  "name": "breakout",
+  "version": "0.1.0",
+  "abi": "1.0",
+  "personality": "step",
+  "entry": "dist/breakout.wasm",
+  "profiles": ["core", "gfx2d"],
+  "optional_profiles": [],
+  "allow_paths": ["."],
+  "allow_net": [],
+  "budget": { "mem_bytes": 8388608, "step_us": 16000 }
+}
+EOF
+
+cat > "$OUT/mandel.manifest.json" <<'EOF'
+{
+  "name": "mandel",
+  "version": "0.1.0",
+  "abi": "1.0",
+  "personality": "step",
+  "entry": "dist/mandel.wasm",
+  "profiles": ["core", "gfx2d"],
+  "optional_profiles": [],
+  "allow_paths": ["."],
+  "allow_net": [],
+  "budget": { "mem_bytes": 8388608, "step_us": 16000 }
+}
+EOF
+
+# Hard check: step cores import nothing; posix apps import only sc.sys.
 if command -v "$NM" >/dev/null 2>&1; then
-  hello_undef="$("$NM" "$OUT/hello-step.wasm" | awk '$1 == "U" {print $2}')"
-  if [ -n "$hello_undef" ]; then
-    echo "error: hello-step has unresolved imports: $hello_undef" >&2
-    exit 1
-  fi
+  for app in hello-step breakout mandel; do
+    undef="$("$NM" "$OUT/$app.wasm" | awk '$1 == "U" {print $2}')"
+    if [ -n "$undef" ]; then
+      echo "error: $app has unresolved imports: $undef" >&2
+      exit 1
+    fi
+  done
   for app in kilo game2048; do
     undef="$("$NM" "$OUT/$app.wasm" | awk '$1 == "U" {print $2}')"
     if [ "$undef" != "sc_sys" ]; then
@@ -122,6 +176,9 @@ if command -v "$NM" >/dev/null 2>&1; then
 fi
 
 for f in "$OUT/hello-step.wasm" "$OUT/kilo.wasm" "$OUT/game2048.wasm" \
-         "$OUT/hello-step.manifest.json" "$OUT/kilo.manifest.json" "$OUT/game2048.manifest.json"; do
+         "$OUT/breakout.wasm" "$OUT/mandel.wasm" \
+         "$OUT/hello-step.manifest.json" "$OUT/kilo.manifest.json" \
+         "$OUT/game2048.manifest.json" "$OUT/breakout.manifest.json" \
+         "$OUT/mandel.manifest.json"; do
   echo "[ok] $f ($(wc -c < "$f") bytes)"
 done

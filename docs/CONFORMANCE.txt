@@ -13,6 +13,18 @@ PASS kilo replay MATCH
 PASS 2048 exit 0
 PASS 2048 no fault
 PASS 2048 replay MATCH
+PASS breakout: gfx sink active
+PASS breakout: no fault
+PASS breakout: frames presented
+PASS breakout: PNG snapshot written
+PASS breakout: second run produces byte-identical PNG (determinism)
+PASS breakout: trace replay MATCH
+PASS breakout: replay reproduces byte-identical PNG snapshot
+PASS breakout: --gfx missing -> E-PROFILE refusal
+PASS mandel: exits 0 on q
+PASS mandel: re-rendered frames presented
+PASS mandel: PNG snapshot written
+PASS mandel: trace replay MATCH
 PASS budget report JSON generated
 ---
-16 passed, 0 failed
+28 passed, 0 failed

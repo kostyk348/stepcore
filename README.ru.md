@@ -4,8 +4,8 @@
 
 ![banner](docs/banner.png)
 
-[![tests](https://img.shields.io/badge/tests-93%20rust%20%2B%2014%20demo%20%2B%2016%20conformance-brightgreen)](#тесты-и-доказательства)
-[![version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-118%20rust%20%2B%2022%20demo%20%2B%2028%20conformance-brightgreen)](#тесты-и-доказательства)
+[![version](https://img.shields.io/badge/version-0.2.0-blue)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-headless%20linux%20%2F%20wasm32-lightgrey)](#что-в-коробке)
 
@@ -21,10 +21,12 @@ StepCore — детерминированная платформа прилож�
   вызовы — эффекты, и работают на том же рантайме;
 - бюджеты времени, памяти и аллокаций **измеряются**, а невыполнение бюджета записывается.
 
-Это первый работающий срез (этап 0 карты и консольная часть этапа 2): ABI 1.0 + headless-хост,
-интерпретатор Wasm без зависимостей с приостановкой/возобновлением, C libc-шим и три
-приложения — эталонный `hello-step` плюс **kilo** (текстовый редактор) и **2048** (игра),
-пересобранные из оригинальных исходников.
+Это работающий срез до этапа 1 карты включительно: ABI 1.0 + headless-хост, интерпретатор
+Wasm без зависимостей с приостановкой/возобновлением, C libc-шим, **gfx2d командный буфер**
+с программным рендерером и desktop-хостом с окном — и пять приложений: эталонный
+`hello-step`, **breakout** (2D-игра) и **mandel** (утилита-просмотрщик множества Мандельброта)
+на профиле gfx2d, а также **kilo** (редактор) и **2048** (игра), пересобранные из
+оригинальных Linux-исходников.
 
 ## Что в коробке
 
@@ -33,10 +35,12 @@ StepCore — детерминированная платформа прилож�
 | спецификация ABI 1.0 | [docs/ABI.md](docs/ABI.md) | кадры входа, поток эффектов, манифест, трассы, step-core и POSIX-личность |
 | `stepcore-abi` | `crates/stepcore-abi` | строгий бинарный кодек, помощники payload, валидатор manifest JSON, трасса, FNV-1a 64 |
 | `stepcore-wasm` | `crates/stepcore-wasm` | парсер/валидатор WebAssembly MVP + интерпретатор с **suspend / resume / yield** (стек вызовов — данные) |
-| `stepcore-rt` | `crates/stepcore-rt` | машинки процессов (step + POSIX), очередь эффектов (таймаут, отмена, backpressure, порядок), capability-политика, виртуальные часы, replay трасс |
-| CLI `stepcore` | `crates/stepcore-cli` | headless-хост: `run`, `replay`, `budget`, `demo`, экранный ANSI-снимок |
-| C SDK | `sdk/` | заголовок step-core SDK, libc-шим + crt0, заголовки |
-| портированные приложения | `apps/`, `dist/` | `hello-step` (step core), `kilo` и `game2048` (POSIX, вендоренные исходники без правок) |
+| `stepcore-rt` | `crates/stepcore-rt` | машинки процессов (step + POSIX), очередь эффектов (таймаут, отмена, backpressure, порядок), маршрутизация `GfxSink`, capability-политика, виртуальные часы, replay трасс |
+| `stepcore-gfx` | `crates/stepcore-gfx` | целочисленный программный рендерер (clear / rect / sprite / text, битмап-шрифт 8x16) + детерминированный PNG-кодек |
+| CLI `stepcore` | `crates/stepcore-cli` | headless-хост: `run`, `replay`, `budget`, `demo`, экранный ANSI-снимок, `--gfx`/`--shot` PNG-снимки |
+| `stepcore-window` | `crates/stepcore-window` | desktop-хост с окном (winit 0.30 + softbuffer 0.4 — единственный крейт с внешними зависимостями): тики 60 Гц, клавиатура → `IN_KEY`, презентация кадров |
+| C SDK | `sdk/` | step-core SDK, gfx2d SDK, libc-шим + crt0, заголовки |
+| приложения | `apps/`, `dist/` | `hello-step`, `breakout`, `mandel` (step cores), `kilo`, `game2048` (POSIX, вендоренные исходники без правок) |
 
 Экраны, отрендеренные `stepcore run` из реального байтового потока консоли:
 
@@ -44,17 +48,24 @@ StepCore — детерминированная платформа прилож�
 |---|---|
 | ![kilo](docs/shots/kilo.png) | ![2048](docs/shots/2048.png) |
 
+Приложения gfx2d (step cores, рендер программного рендерера):
+
+| breakout (игра, headless `--shot`) | mandel (утилита, headless `--shot`) | живое окно (`stepcore-window`, X11) |
+|---|---|---|
+| ![breakout](docs/shots/breakout.png) | ![mandel](docs/shots/mandel.png) | ![window](docs/shots/breakout-window.png) |
+
 ## Быстрый старт
 
 Нужны: Rust ≥ 1.75, `clang` с целью wasm32 (`wasm-ld`), `llvm-nm` (проверка импортов/экспортов
-в скрипте сборки). Зависимостей-крейтов ноль: только std.
+в скрипте сборки). Базовые крейты (abi, wasm, rt, cli, gfx) — ноль зависимостей из crates.io;
+внешние крейты (`winit`, `softbuffer`) тянет только desktop-хост с окном.
 
 ```bash
-cargo build --release            # CLI: target/release/stepcore
+cargo build --release            # target/release/stepcore + stepcore-window
 bash tools/build-apps.sh         # пересборка dist/*.wasm из C-исходников (clang -> wasm32)
-./target/release/stepcore demo   # самопроверка end-to-end: ожидается 14/14 checks passed
-cargo test --workspace           # 93 Rust-теста
-bash tests/conformance.sh ./target/release/stepcore   # 16 проверок conformance
+./target/release/stepcore demo   # самопроверка end-to-end: ожидается 22/22 checks passed
+cargo test --workspace           # 118 Rust-тестов
+bash tests/conformance.sh ./target/release/stepcore   # 28 проверок conformance
 ```
 
 ### Запуск портированных приложений без экрана
@@ -79,6 +90,15 @@ printf 'type "a"\ntype "d"\ntype "s"\ntype "w"\ntype "q"\ntype "y"\n' > /tmp/g.s
 
 # 5. бюджеты
 ./target/release/stepcore budget dist/hello-step.wasm --script /tmp/hello.script --runs 5
+
+# 6. gfx2d без экрана: программный рендерер + PNG-снимок
+printf 'tick 16\nkey space\ntick 16\nkey right\ntick 16\n' > /tmp/breakout.script
+./target/release/stepcore run dist/breakout.wasm --gfx --shot /tmp/breakout.png --script /tmp/breakout.script --sandbox /tmp/sb-gfx
+
+# 7. gfx2d в настоящем окне (X11/Wayland); выход — как в приложении
+./target/release/stepcore-window dist/breakout.wasm
+#    X11 end-to-end (XTEST-клавиши + скриншот окна + чистый выход):
+bash scripts/e2e_gfx_window.sh ./target/release/stepcore-window dist/breakout.wasm docs/shots/breakout-window.png
 ```
 
 `run --json` печатает машиночитаемую сводку (`exit`, `fault`, `steps`, `effects`, `logs`,
@@ -105,15 +125,17 @@ printf 'type "a"\ntype "d"\ntype "s"\ntype "w"\ntype "q"\ntype "y"\n' > /tmp/g.s
 ```
 apps:  hello-step (step core)                 kilo, game2048 (POSIX, пересобраны из C)
              |                                     |
-sdk:   stepcore_sdk.h                       libc-shim (shim.c) + crt0.c
-             |                                     |  один импорт: sc.sys(kind, ptr, len)
-ABI:   input_frame / effects_stream / manifest.json                          (stepcore-abi)
-             |                                     |
-runtime: step-машина    |   POSIX-машина (приостановка на блокирующих вызовах)  (stepcore-rt)
-             |                                     |
+sdk:   stepcore_sdk.h + gfx2d/stepcore_gfx.h        libc-shim (shim.c) + crt0.c
+             |                                       | один импорт: sc.sys(kind, ptr, len)
+ABI:   input_frame / effects_stream / manifest.json / gfx-кадр                (stepcore-abi)
+             |                                       |
+runtime: step-машина + GfxSink  |  POSIX-машина (приостановка на блокирующих вызовах) (stepcore-rt)
+             |                                       |
 wasm:  интерпретатор WebAssembly MVP с приостановкой/возобновлением           (stepcore-wasm)
-             |                                     |
-host:  headless CLI: run / replay / budget / demo + ANSI-снимок экрана      (stepcore-cli)
+             |                                       |
+hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
+       desktop-хост с окном (winit+softbuffer)              (stepcore-window)
+       целочисленный программный рендерер + PNG-кодек       (stepcore-gfx)
 ```
 
 Две личности на одном ABI (подробности в [docs/ABI.md](docs/ABI.md) и [docs/ARCH.md](docs/ARCH.md)):
@@ -127,6 +149,15 @@ host:  headless CLI: run / replay / budget / demo + ANSI-снимок экран
    Блокирующие вызовы (`read(0)`, `sleep`) **приостанавливают** интерпретатор: стек операндов,
    кадры вызовов и счётчик команд — это данные, поэтому рантайм паркует процесс на виртуальных
    часах и позже возобновляет импорт со значением-ответом. Без потоков и без Asyncify.
+3. **профиль gfx2d** (`docs/ABI.md §10`) — кадр это один синхронный эффект со списком команд
+   (`CLEAR`, `RECT`, `SPRITE`, `TEXT`, `PRESENT`); текстуры загружаются по хэндлу
+   (`EFF_GFX_CREATE_TEXTURE`, асинхронно с ответом), удаляются синхронно, размер вьюпорта
+   запрашивается (`EFF_GFX_SIZE`). Рантайм строго проверяет кадры (`E-ABI` на битом payload),
+   лимиты текстур (`IN_IO_ERR(denied)`) и отдаёт команды в `GfxSink`: headless CLI подключает
+   целочисленный программный рендерер и умеет сохранить детерминированный PNG (`--shot`);
+   desktop-хост показывает кадр в окне winit. Требование `gfx2d` без sink отвергается с
+   `E-PROFILE` (headless: нужен `--gfx`); опциональный `gfx2d` деградирует. Записанная трасса
+   воспроизводит те же кадры и **побайтово тот же PNG-снимок** (проверяется demo и conformance).
 
 Семантика эффектов реализована и проверена в `crates/stepcore-rt/tests/semantics.rs`:
 
@@ -148,32 +179,46 @@ host:  headless CLI: run / replay / budget / demo + ANSI-снимок экран
 Реальный вывод этого рабочего дерева лежит в [docs/DEMO.txt](docs/DEMO.txt) и
 [docs/CONFORMANCE.txt](docs/CONFORMANCE.txt):
 
-- `cargo test --workspace` → **93 passed** (abi 36, wasm 30, rt unit 7, rt semantics 12, cli 8);
-  фаззинг парсера: 60 000 случайных/мутированных wasm-буферов, wire+JSON: 100 000 буферов — без паник.
-- `stepcore demo` → **14/14 проверок**: детерминизм и replay hello-step, правка/сохранение и экран
-  kilo, ходы и экран 2048, replay для всех трёх.
-- `tests/conformance.sh` → **16 passed, 0 failed**.
+- `cargo test --workspace` → **118 passed** (abi 39 вкл. gfx-кодек, wasm 30, rt unit 7, rt
+  semantics 12, rt gfx_sink 6, gfx-рендерер 16, cli 8); фаззинг парсера: 60 000 случайных/
+  мутированных wasm-буферов, wire+JSON: 100 000 буферов, PNG-декод на битом вводе — без паник.
+- `stepcore demo` → **22/22 проверок**: детерминизм и replay hello-step, правка/сохранение и экран
+  kilo, ходы и экран 2048, кадры breakout + проверки пикселей (фон, кирпичи, платформа),
+  PNG-roundtrip, **байт-идентичный PNG из replay**, цвета фрактала mandel и replay.
+- `tests/conformance.sh` → **28 passed, 0 failed** (плюс `--gfx/--shot`, равенство PNG из replay,
+  отказ `E-PROFILE` без `--gfx`).
+- `scripts/e2e_gfx_window.sh` на X11 → PASS: живое окно `stepcore-window`, XTEST-клавиши доходят,
+  Escape завершает с `exit=Some(0)`, `frames_presented=143–150` за ~2.5 с (~57 fps), снят скриншот
+  окна 640x480 (`docs/shots/breakout-window.png`).
 
 Измеренные числа (полная таблица и оговорки — в [docs/BUDGETS.md](docs/BUDGETS.md)):
 
 | метрика | измерено |
 |---|---|
-| размер модуля | hello-step 4 132 Б · kilo 45 885 Б · 2048 32 065 Б |
-| время шага (`hello-step`, release) | p50 12,9 мкс · p99 28,2 мкс |
-| пик памяти гостя | hello-step 1,25 МБ · kilo 192 КБ · 2048 192 КБ |
-| аллокации хоста на шаг | **40,2** (`hello-step`) — цель 0 **пока не достигнута** |
-| RSS хоста в бюджетных прогонах | 3,3–5,6 МБ |
+| размер модуля | hello-step 4 132 Б · breakout 7 025 Б · mandel 6 101 Б · 2048 32 065 Б · kilo 45 885 Б |
+| время шага (release) | hello-step p50 12,9 мкс · breakout p50 55 мкс (p99 3,36 мс — загрузка текстур) · mandel p99 203 мс (пересчёт текстуры по клавише) |
+| пик памяти гостя | hello-step 1,25 МБ · breakout 512 КБ · mandel 576 КБ · kilo/2048 192 КБ |
+| аллокации хоста на шаг | **40,2** hello-step · **930** breakout · **85 782** mandel — цель 0 **пока не достигнута** |
+| темп кадров окна (X11 e2e) | 143–150 кадров за ~2,5 с ≈ 57 fps при 640x480 |
+| RSS хоста в бюджетных прогонах | 3,4–5,7 МБ |
 
 ## Честные ограничения
 
 Это работающий срез, а не вся карта. Чего **нет**:
 
-- **Нет GUI-хоста desktop, хоста Android, хоста PS Vita, командного буфера gfx2d/gfx3d,
-  аудио, сети, spawn и пакетного репозитория.** Зарезервированные виды эффектов отвечают
-  `IN_IO_ERR(unsupported)` / `ENOSYS`; ничего не додумано молча (открытые решения владельца из
-  §14 карты остаются открытыми, см. [docs/adr/0001-mvp-decisions.md](docs/adr/0001-mvp-decisions.md)).
+- **Нет хоста Android, хоста PS Vita, gfx3d, аудио, сети, spawn и пакетного репозитория.**
+  gfx2d (2D командный буфер, программный рендерер, desktop-хост с окном) реализован; gfx3d
+  (бит 2 профиля) и остальные зарезервированные виды эффектов отвечают `IN_IO_ERR(unsupported)`
+  / `ENOSYS`. Ничего не додумано молча (открытые решения владельца из §14 карты остаются
+  открытыми, см. [docs/adr/0001-mvp-decisions.md](docs/adr/0001-mvp-decisions.md),
+  [docs/adr/0002-gfx2d-and-desktop-host.md](docs/adr/0002-gfx2d-and-desktop-host.md)).
+- **gfx2d — только для step-ядер** — SDL-шима для POSIX-приложений пока нет. Оконный хост —
+  одно окно фиксированного размера (Linux/X11 проверен; путь Wayland компилируется через winit),
+  без resize, геймпада и аудио; рендерер — целочисленный пиксель-арт (nearest, без сглаживания).
+  `mandel` пересчитывает текстуру 160×120×64 в интерпретаторе (~200 мс на клавишу).
 - **`fork()` возвращает `ENOSYS`** в libc-шиме (§9 карты: идею fork владельца здесь не изобретают).
-- **Ноль аллокаций на шаг не достигнут** (измерено 40,2 аллокации/шаг; дальше — арена).
+- **Ноль аллокаций на шаг не достигнут** (40,2/шаг hello-step, 930/шаг breakout, 85 782/шаг
+  mandel; дальше — арена и заимствованные буферы текстур).
 - **Интерпретация, не AOT** — шаг ~13 мкс на этой машине; интерпретатор — обязательный запасной
   профиль §4.1 карты, AOT/JIT встанет за тот же `Instance`/`Host` позже.
 - **Валидация Wasm структурная** (секции, индексы, лимиты, опкоды); полной проверки типов
@@ -205,11 +250,14 @@ host:  headless CLI: run / replay / budget / demo + ANSI-снимок экран
 ```
 crates/stepcore-abi     форматы провода / манифест / трасса    (docs/ABI.md)
 crates/stepcore-wasm    парсер wasm MVP + интерпретатор с приостановкой
-crates/stepcore-rt      рантайм: машинки процессов, политика, replay
-crates/stepcore-cli     бинарь `stepcore`
-sdk/                    C-заголовки, step-core SDK, libc-шим + crt0
-apps/hello-step, apps/kilo, apps/game2048   исходники (vendor = upstream, sha256 сверены)
+crates/stepcore-rt      рантайм: машинки процессов, GfxSink, политика, replay
+crates/stepcore-gfx     программный gfx2d рендерер + PNG-кодек (ноль зависимостей)
+crates/stepcore-cli     бинарь `stepcore` (headless-хост)
+crates/stepcore-window  бинарь `stepcore-window` (winit + softbuffer desktop-хост)
+sdk/                    C-заголовки, step-core SDK, gfx2d SDK, libc-шим + crt0
+apps/hello-step, apps/breakout, apps/mandel, apps/kilo, apps/game2048
 dist/                   собранные .wasm + manifest.json
+scripts/e2e_gfx_window.sh   живой X11 e2e окна (xdotool клавиши + import скриншот)
 tests/conformance.sh    conformance уровня CLI
 docs/                   ABI, ARCH, BUDGETS, PROVENANCE, ADR, снимки, DEMO.txt
 tools/build-apps.sh     сборка clang -> wasm32

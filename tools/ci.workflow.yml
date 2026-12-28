@@ -27,7 +27,7 @@ jobs:
       - name: Rebuild wasm apps from source (clang -> wasm32)
         run: bash tools/build-apps.sh
 
-      - name: Build release CLI
+      - name: Build release binaries (CLI + window host)
         run: cargo build --release --locked
 
       - name: End-to-end demo (hello-step, kilo, 2048, deterministic replay)

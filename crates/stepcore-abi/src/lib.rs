@@ -6,6 +6,8 @@
 
 #![forbid(unsafe_code)]
 
+pub mod gfx;
+
 use std::fmt;
 
 pub const ABI_MAJOR: u16 = 1;
@@ -83,6 +85,12 @@ pub mod effect {
     pub const AUDIO_WRITE: u16 = 16;
     /// Set file length to `size` (fopen "w" truncation, ABI 1.0 addendum).
     pub const FS_TRUNCATE: u16 = 17;
+    /// gfx2d: create/replace a texture (async, ABI §10).
+    pub const GFX_CREATE_TEXTURE: u16 = 18;
+    /// gfx2d: destroy a texture (sync).
+    pub const GFX_DESTROY_TEXTURE: u16 = 19;
+    /// gfx2d: ask for the viewport size (async, reply w:u32,h:u32).
+    pub const GFX_SIZE: u16 = 20;
 }
 
 /// Error codes carried in `IN_IO_ERR` payloads.

@@ -4,15 +4,19 @@ mod screen;
 mod script;
 
 use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use screen::Screen;
 use script::{key_to_bytes, key_to_code, parse_script, Cmd};
 
+use stepcore_abi::gfx::GfxCmd;
 use stepcore_abi::{Manifest, Personality, TraceLog};
-use stepcore_rt::{HostConfig, PumpOutcome, ReplayReport, Runtime, RuntimeOpts};
+use stepcore_gfx::{Framebuffer, Renderer};
+use stepcore_rt::{GfxSink, HostConfig, PumpOutcome, ReplayReport, Runtime, RuntimeOpts};
 
 // ---- counting allocator (budget measurement) -------------------------------
 
@@ -43,6 +47,46 @@ static GLOBAL: CountingAlloc = CountingAlloc;
 
 fn allocs() -> u64 {
     ALLOCS.load(Ordering::Relaxed)
+}
+
+/// Headless gfx2d sink: a shared software renderer the CLI snapshots after the run.
+struct HeadlessGfx {
+    renderer: Rc<RefCell<Renderer>>,
+}
+
+impl GfxSink for HeadlessGfx {
+    fn create_texture(&mut self, handle: u32, w: u16, h: u16, rgba: &[u8]) -> Result<(), String> {
+        self.renderer
+            .borrow_mut()
+            .create_texture(handle, w, h, rgba)
+    }
+    fn destroy_texture(&mut self, handle: u32) {
+        self.renderer.borrow_mut().destroy_texture(handle);
+    }
+    fn draw_frame(&mut self, cmds: &[GfxCmd], _now_ms: u64) -> Result<bool, String> {
+        Ok(self.renderer.borrow_mut().draw_cmds(cmds)?.presented)
+    }
+    fn size(&self) -> (u32, u32) {
+        let r = self.renderer.borrow();
+        (r.width(), r.height())
+    }
+}
+
+fn parse_gfx_size(s: &str) -> Result<(u32, u32), String> {
+    let (w, h) = s
+        .split_once(['x', 'X'])
+        .ok_or_else(|| format!("bad gfx size '{}' (expected WxH)", s))?;
+    let w: u32 = w.parse().map_err(|_| format!("bad gfx width '{}'", w))?;
+    let h: u32 = h.parse().map_err(|_| format!("bad gfx height '{}'", h))?;
+    if w == 0 || h == 0 || w > 4096 || h > 4096 {
+        return Err(format!("gfx size {}x{} out of range (1..=4096)", w, h));
+    }
+    Ok((w, h))
+}
+
+fn write_png(path: &str, fb: &Framebuffer) -> Result<(), String> {
+    let png = stepcore_gfx::encode_png(fb.width, fb.height, &fb.rgba);
+    fs::write(path, &png).map_err(|e| format!("cannot write {}: {}", path, e))
 }
 
 // ---- app loading ------------------------------------------------------------
@@ -109,6 +153,9 @@ struct RunOut {
     waiting_stdin: bool,
     screen: String,
     total_wall_ns: u128,
+    gfx_enabled: bool,
+    frames_presented: u64,
+    presented: Option<Framebuffer>,
 }
 
 fn run_script(
@@ -119,6 +166,7 @@ fn run_script(
     max_ops: Option<u64>,
     extra_args: &[String],
     print_logs: bool,
+    gfx_size: Option<(u32, u32)>,
 ) -> Result<RunOut, String> {
     let cmds = parse_script(script_text)?;
     let tty_cols = cfg.tty_cols as usize;
@@ -138,6 +186,13 @@ fn run_script(
 
     let t_wall = std::time::Instant::now();
     let mut rt = Runtime::new(&app.manifest, &app.wasm, opts).map_err(|e| e.to_string())?;
+    let gfx_renderer: Option<Rc<RefCell<Renderer>>> = gfx_size.map(|(w, h)| {
+        let r = Rc::new(RefCell::new(Renderer::new(w, h)));
+        rt.attach_gfx(Box::new(HeadlessGfx {
+            renderer: r.clone(),
+        }));
+        r
+    });
     let allocs0 = allocs();
     let mut printed_logs = 0usize;
     let mut memory_peak_pages = rt.inst.memory_pages();
@@ -233,6 +288,14 @@ fn run_script(
         waiting_stdin: rt.waiting_for_stdin(),
         screen: String::new(),
         total_wall_ns: wall,
+        gfx_enabled: gfx_renderer.is_some(),
+        frames_presented: gfx_renderer
+            .as_ref()
+            .map(|r| r.borrow().frames_presented())
+            .unwrap_or(0),
+        presented: gfx_renderer
+            .as_ref()
+            .and_then(|r| r.borrow().last_presented().cloned()),
     };
     out.screen = scr.snapshot();
     Ok(out)
@@ -260,7 +323,7 @@ fn print_out_json(o: &RunOut) {
         .map(|(l, m)| format!("{{\"level\":{},\"msg\":\"{}\"}}", l, esc(m)))
         .collect();
     println!(
-        "{{\"exit\":{},\"fault\":{},\"steps\":{},\"effects\":{},\"logs\":[{}],\"stdout_bytes\":{},\"stderr_bytes\":{},\"trace_digest\":\"{}\",\"screen\":\"{}\",\"waiting_stdin\":{}}}",
+        "{{\"exit\":{},\"fault\":{},\"steps\":{},\"effects\":{},\"logs\":[{}],\"stdout_bytes\":{},\"stderr_bytes\":{},\"trace_digest\":\"{}\",\"screen\":\"{}\",\"waiting_stdin\":{},\"gfx\":{},\"frames_presented\":{}}}",
         o.exit.map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
         o.fault.as_ref().map(|f| format!("\"{}\"", esc(f))).unwrap_or_else(|| "null".into()),
         o.steps,
@@ -270,7 +333,9 @@ fn print_out_json(o: &RunOut) {
         o.stderr.len(),
         stepcore_abi::hex64(o.trace.effects_digest()),
         esc(&o.screen),
-        o.waiting_stdin
+        o.waiting_stdin,
+        o.gfx_enabled,
+        o.frames_presented
     );
 }
 
@@ -304,6 +369,7 @@ fn cmd_budget(args: &[String]) -> i32 {
     let mut runs: usize = 1;
     let mut json = false;
     let mut extra_args: Vec<String> = Vec::new();
+    let mut gfx_size: Option<(u32, u32)> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -326,6 +392,21 @@ fn cmd_budget(args: &[String]) -> i32 {
                 }
             }
             "--json" => json = true,
+            "--gfx" => gfx_size = Some((640, 480)),
+            "--gfx-size" => {
+                i += 1;
+                match args.get(i).map(|s| parse_gfx_size(s)) {
+                    Some(Ok(sz)) => gfx_size = Some(sz),
+                    Some(Err(e)) => {
+                        eprintln!("error: {}", e);
+                        return 2;
+                    }
+                    None => {
+                        eprintln!("--gfx-size needs WxH");
+                        return 2;
+                    }
+                }
+            }
             s if s.starts_with("--") => {
                 eprintln!("unknown flag {}", s);
                 return 2;
@@ -387,6 +468,7 @@ fn cmd_budget(args: &[String]) -> i32 {
             None,
             &extra_args,
             false,
+            gfx_size,
         ) {
             Ok(o) => {
                 step_times.extend(o.step_times_ns.iter().copied());
@@ -488,9 +570,35 @@ fn cmd_replay(args: &[String]) -> i32 {
     let mut sandbox: Option<String> = None;
     let mut json = false;
     let mut extra_args: Vec<String> = Vec::new();
+    let mut shot: Option<String> = None;
+    let mut gfx_size_s = String::from("640x480");
+    let mut gfx = false;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
+            "--gfx" => gfx = true,
+            "--gfx-size" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => gfx_size_s = v.clone(),
+                    None => {
+                        eprintln!("--gfx-size needs WxH");
+                        return 2;
+                    }
+                }
+                gfx = true;
+            }
+            "--shot" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => shot = Some(v.clone()),
+                    None => {
+                        eprintln!("--shot needs a FILE");
+                        return 2;
+                    }
+                }
+                gfx = true;
+            }
             "--trace" => {
                 i += 1;
                 trace_file = args.get(i).cloned();
@@ -547,8 +655,45 @@ fn cmd_replay(args: &[String]) -> i32 {
         .unwrap_or_else(|| std::env::temp_dir().join("stepcore-replay-sandbox"));
     let mut opts = RuntimeOpts::new(sandbox);
     opts.args = extra_args;
-    match Runtime::replay(&app.manifest, &app.wasm, &trace, opts) {
+    let (gfx_sink, gfx_renderer): (Option<Box<dyn GfxSink>>, Option<Rc<RefCell<Renderer>>>) = if gfx
+    {
+        match parse_gfx_size(&gfx_size_s) {
+            Ok((w, h)) => {
+                let r = Rc::new(RefCell::new(Renderer::new(w, h)));
+                (
+                    Some(Box::new(HeadlessGfx {
+                        renderer: r.clone(),
+                    }) as Box<dyn GfxSink>),
+                    Some(r),
+                )
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return 2;
+            }
+        }
+    } else {
+        (None, None)
+    };
+    match Runtime::replay_with_gfx(&app.manifest, &app.wasm, &trace, opts, gfx_sink) {
         Ok(r) => {
+            if let Some(sf) = &shot {
+                match gfx_renderer
+                    .as_ref()
+                    .and_then(|r| r.borrow().last_presented().cloned())
+                {
+                    Some(fb) => {
+                        if let Err(e) = write_png(sf, &fb) {
+                            eprintln!("error: {}", e);
+                            return 2;
+                        }
+                    }
+                    None => {
+                        eprintln!("error: --shot requested but replay presented no frame");
+                        return 2;
+                    }
+                }
+            }
             print_replay_report(&app.manifest.name, &r, json);
             if r.matched {
                 0
@@ -613,6 +758,9 @@ fn cmd_run(args: &[String]) -> i32 {
     let mut no_auto_clock = false;
     let mut max_ops: Option<u64> = None;
     let mut extra_args: Vec<String> = Vec::new();
+    let mut gfx = false;
+    let mut gfx_size_s = String::from("640x480");
+    let mut shot: Option<String> = None;
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
@@ -640,6 +788,29 @@ fn cmd_run(args: &[String]) -> i32 {
             }
             "--json" => json = true,
             "--raw" => raw = true,
+            "--gfx" => gfx = true,
+            "--gfx-size" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => gfx_size_s = v.clone(),
+                    None => {
+                        eprintln!("--gfx-size needs WxH");
+                        return 2;
+                    }
+                }
+                gfx = true;
+            }
+            "--shot" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => shot = Some(v.clone()),
+                    None => {
+                        eprintln!("--shot needs a FILE");
+                        return 2;
+                    }
+                }
+                gfx = true;
+            }
             "--no-auto-clock" => no_auto_clock = true,
             s if s.starts_with("--") => {
                 eprintln!("unknown flag {}", s);
@@ -680,6 +851,17 @@ fn cmd_run(args: &[String]) -> i32 {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
     let mut cfg = HostConfig::default();
     cfg.auto_clock = !no_auto_clock;
+    let gfx_size = if gfx {
+        match parse_gfx_size(&gfx_size_s) {
+            Ok(sz) => Some(sz),
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
     let out = match run_script(
         &app,
         &script,
@@ -688,6 +870,7 @@ fn cmd_run(args: &[String]) -> i32 {
         max_ops,
         &extra_args,
         !json && !raw,
+        gfx_size,
     ) {
         Ok(o) => o,
         Err(e) => {
@@ -710,11 +893,12 @@ fn cmd_run(args: &[String]) -> i32 {
             println!("{}", String::from_utf8_lossy(&out.stderr));
         }
         println!(
-            "--- {} steps={} effects={} memory_peak={} pages exit={} ---",
+            "--- {} steps={} effects={} memory_peak={} pages frames={} exit={} ---",
             app.manifest.name,
             out.steps,
             out.effects,
             out.memory_peak_pages,
+            out.frames_presented,
             out.exit
                 .map(|c| c.to_string())
                 .unwrap_or_else(|| "none".to_string())
@@ -725,6 +909,20 @@ fn cmd_run(args: &[String]) -> i32 {
         if let Err(e) = fs::write(tf, &bytes) {
             eprintln!("cannot write trace {}: {}", tf, e);
             return 2;
+        }
+    }
+    if let Some(sf) = &shot {
+        match &out.presented {
+            Some(fb) => {
+                if let Err(e) = write_png(sf, fb) {
+                    eprintln!("error: {}", e);
+                    return 2;
+                }
+            }
+            None => {
+                eprintln!("error: --shot requested but no frame was presented");
+                return 2;
+            }
         }
     }
     if let Some(f) = &out.fault {
@@ -797,7 +995,7 @@ fn cmd_demo(_args: &[String]) -> i32 {
         return 2;
     }
     let mut apps: std::collections::BTreeMap<String, App> = std::collections::BTreeMap::new();
-    for name in ["hello-step", "kilo", "game2048"] {
+    for name in ["hello-step", "kilo", "game2048", "breakout", "mandel"] {
         let p = dist.join(format!("{}.wasm", name));
         match load_app(p.to_str().unwrap_or(name)) {
             Ok(a) => {
@@ -814,7 +1012,16 @@ fn cmd_demo(_args: &[String]) -> i32 {
     if let Some(app) = apps.get("hello-step") {
         let sb = demo_sandbox("hello");
         let script = "tick 16\ntick 16\nkey a\ntype hello\ntick 16\n";
-        let r1 = run_script(app, script, &sb, HostConfig::default(), None, &[], false);
+        let r1 = run_script(
+            app,
+            script,
+            &sb,
+            HostConfig::default(),
+            None,
+            &[],
+            false,
+            None,
+        );
         let r2 = run_script(
             app,
             script,
@@ -823,6 +1030,7 @@ fn cmd_demo(_args: &[String]) -> i32 {
             None,
             &[],
             false,
+            None,
         );
         match (&r1, &r2) {
             (Ok(a), Ok(b)) => {
@@ -878,7 +1086,16 @@ fn cmd_demo(_args: &[String]) -> i32 {
         let script = "arg doc.txt\ntype \"line1\\rline2\\r\"\ntype \"\\x13\"\ntype \"\\x11\"\n";
         let mut opts = RuntimeOpts::new(sb.clone());
         opts.args = vec![app.manifest.name.clone(), "doc.txt".into()];
-        match run_script(app, script, &sb, HostConfig::default(), None, &[], false) {
+        match run_script(
+            app,
+            script,
+            &sb,
+            HostConfig::default(),
+            None,
+            &[],
+            false,
+            None,
+        ) {
             Ok(o) => {
                 c.add(
                     "kilo: exits cleanly after Ctrl-S Ctrl-Q",
@@ -918,7 +1135,16 @@ fn cmd_demo(_args: &[String]) -> i32 {
     if let Some(app) = apps.get("game2048") {
         let sb = demo_sandbox("2048");
         let script = "type \"a\"\ntype \"d\"\ntype \"s\"\ntype \"w\"\ntype \"q\"\ntype \"y\"\n";
-        match run_script(app, script, &sb, HostConfig::default(), None, &[], false) {
+        match run_script(
+            app,
+            script,
+            &sb,
+            HostConfig::default(),
+            None,
+            &[],
+            false,
+            None,
+        ) {
             Ok(o) => {
                 c.add(
                     "2048: moves accepted, quits on q+y",
@@ -950,11 +1176,178 @@ fn cmd_demo(_args: &[String]) -> i32 {
         }
     }
 
+    // ---- 4. gfx2d: breakout game + mandelbrot utility -------------------------
+    if let Some(app) = apps.get("breakout") {
+        let sb = demo_sandbox("breakout");
+        let script = "tick 16\ntick 16\nkey space\ntick 16\nkey right\ntick 16\nkey left\ntick 16\ntick 16\n";
+        match run_script(
+            app,
+            script,
+            &sb,
+            HostConfig::default(),
+            None,
+            &[],
+            false,
+            Some((640, 480)),
+        ) {
+            Ok(o) => {
+                c.add(
+                    "breakout: runs, no fault, frames presented",
+                    o.fault.is_none() && o.frames_presented > 0,
+                    format!("fault={:?} frames={}", o.fault, o.frames_presented),
+                );
+                let fb = o.presented.clone();
+                c.add(
+                    "breakout: 640x480 frame captured",
+                    matches!(&fb, Some(f) if f.width == 640 && f.height == 480),
+                    format!("presented={:?}", fb.as_ref().map(|f| (f.width, f.height))),
+                );
+                if let Some(f) = &fb {
+                    let (mut bg, mut teal, mut orange) = (0u32, 0u32, 0u32);
+                    for px in f.rgba.chunks_exact(4) {
+                        let (r, g, b) = (px[0], px[1], px[2]);
+                        if (r, g, b) == (10, 12, 22) {
+                            bg += 1;
+                        }
+                        if r < 100 && g > 150 && b > 150 {
+                            teal += 1;
+                        }
+                        if r > 200 && (80..=180).contains(&g) && b < 80 {
+                            orange += 1;
+                        }
+                    }
+                    c.add(
+                        "breakout: background, brick and paddle pixels present",
+                        bg > 1000 && orange > 1000 && teal > 50,
+                        format!("bg={} orange={} teal={}", bg, orange, teal),
+                    );
+                    let png = stepcore_gfx::encode_png(f.width, f.height, &f.rgba);
+                    let rt_ok = stepcore_gfx::decode_png(&png)
+                        .map(|(w, h, rgba)| w == f.width && h == f.height && rgba == f.rgba)
+                        .unwrap_or(false);
+                    c.add(
+                        "breakout: PNG snapshot roundtrips (encode -> decode -> same pixels)",
+                        rt_ok,
+                        format!("png {} bytes", png.len()),
+                    );
+                    // replay determinism: the replayed frame encodes to the same PNG bytes
+                    let live_png = png;
+                    let r_rep = Rc::new(RefCell::new(Renderer::new(640, 480)));
+                    let mut opts = RuntimeOpts::new(sb.clone());
+                    opts.args = vec![app.manifest.name.clone()];
+                    let rep = Runtime::replay_with_gfx(
+                        &app.manifest,
+                        &app.wasm,
+                        &o.trace,
+                        opts,
+                        Some(Box::new(HeadlessGfx {
+                            renderer: r_rep.clone(),
+                        })),
+                    );
+                    let replay_png = r_rep
+                        .borrow()
+                        .last_presented()
+                        .map(|f| stepcore_gfx::encode_png(f.width, f.height, &f.rgba));
+                    let ok = match &rep {
+                        Ok(r) => r.matched && replay_png.as_deref() == Some(live_png.as_slice()),
+                        Err(_) => false,
+                    };
+                    c.add(
+                        "breakout: replay reproduces a byte-identical PNG snapshot",
+                        ok,
+                        format!(
+                            "replay={:?}",
+                            rep.as_ref().map(|r| (r.matched, r.first_mismatch.clone()))
+                        ),
+                    );
+                }
+            }
+            Err(e) => c.add("breakout: runs", false, e),
+        }
+    }
+
+    if let Some(app) = apps.get("mandel") {
+        let sb = demo_sandbox("mandel");
+        let script = "tick 16\nkey right\nkey +\nkey q\n";
+        match run_script(
+            app,
+            script,
+            &sb,
+            HostConfig::default(),
+            None,
+            &[],
+            false,
+            Some((640, 480)),
+        ) {
+            Ok(o) => {
+                c.add(
+                    "mandel: runs, quits on q with exit 0",
+                    o.fault.is_none() && o.exit == Some(0) && o.frames_presented >= 2,
+                    format!(
+                        "fault={:?} exit={:?} frames={}",
+                        o.fault, o.exit, o.frames_presented
+                    ),
+                );
+                if let Some(f) = &o.presented {
+                    let mut distinct = std::collections::BTreeSet::new();
+                    let mut dark = 0u32;
+                    for px in f.rgba.chunks_exact(4) {
+                        distinct.insert((px[0] as u32) << 16 | (px[1] as u32) << 8 | px[2] as u32);
+                        if px[0] < 12 && px[1] < 12 && px[2] < 26 {
+                            dark += 1;
+                        }
+                    }
+                    c.add(
+                        "mandel: fractal frame has interior + many colors",
+                        distinct.len() > 30 && dark > 500,
+                        format!("distinct={} dark={}", distinct.len(), dark),
+                    );
+                } else {
+                    c.add(
+                        "mandel: fractal frame has interior + many colors",
+                        false,
+                        "no presented frame",
+                    );
+                }
+                let r_rep = Rc::new(RefCell::new(Renderer::new(640, 480)));
+                let mut opts = RuntimeOpts::new(sb.clone());
+                opts.args = vec![app.manifest.name.clone()];
+                let rep = Runtime::replay_with_gfx(
+                    &app.manifest,
+                    &app.wasm,
+                    &o.trace,
+                    opts,
+                    Some(Box::new(HeadlessGfx {
+                        renderer: r_rep.clone(),
+                    })),
+                );
+                c.add(
+                    "mandel: trace replay matches",
+                    matches!(&rep, Ok(r) if r.matched),
+                    format!(
+                        "replay={:?}",
+                        rep.as_ref().map(|r| (r.matched, r.first_mismatch.clone()))
+                    ),
+                );
+            }
+            Err(e) => c.add("mandel: runs", false, e),
+        }
+    }
+
     // ---- 4. budget numbers ---------------------------------------------------
     if let Some(app) = apps.get("hello-step") {
         let sb = demo_sandbox("budget");
         let script = "tick 16\ntick 16\ntick 16\n";
-        if let Ok(o) = run_script(app, script, &sb, HostConfig::default(), None, &[], false) {
+        if let Ok(o) = run_script(
+            app,
+            script,
+            &sb,
+            HostConfig::default(),
+            None,
+            &[],
+            false,
+            None,
+        ) {
             let mut times = o.step_times_ns.clone();
             times.sort_unstable();
             println!(
@@ -995,10 +1388,14 @@ fn main() {
             );
             println!("usage:");
             println!("  stepcore run <app-dir|module.wasm> [--script FILE] [--sandbox DIR] [--trace FILE] [--json] [--raw]");
-            println!("  stepcore replay <app> --trace FILE [--sandbox DIR] [--json]");
-            println!("  stepcore budget <app> --script FILE [--sandbox DIR] [--runs N] [--json]");
+            println!("               [--gfx [--gfx-size WxH] [--shot FILE.png]]");
+            println!("  stepcore replay <app> --trace FILE [--sandbox DIR] [--json] [--gfx [--gfx-size WxH] [--shot FILE.png]]");
+            println!(
+                "  stepcore budget <app> --script FILE [--sandbox DIR] [--runs N] [--gfx] [--json]"
+            );
             println!("  stepcore demo");
             println!("  stepcore version");
+            println!("  (desktop window host: separate binary `stepcore-window <app> [--sandbox DIR] [--size WxH]`)");
             0
         }
         Some(other) => {

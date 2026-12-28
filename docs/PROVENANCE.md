@@ -23,7 +23,8 @@ the console part of stage 2 (§8, libc-shim and first rebuilds):
 | kilo | https://github.com/antirez/kilo (`master/kilo.c`) | BSD-2-Clause (see `apps/kilo/vendor/LICENSE`) | text editor; POSIX personality, rebuilt from source with the libc-shim |
 | game2048 | https://github.com/mevdschee/2048.c (`master/2048.c`) | MIT (see `apps/game2048/vendor/LICENSE`) | terminal 2048 game; POSIX personality, rebuilt from source |
 
-`hello-step` is original, written for this repository against `docs/ABI.md §6`.
+`hello-step`, `breakout` (a playable Breakout game) and `mandel` (a Mandelbrot viewer
+utility) are original, written for this repository against `docs/ABI.md §6` and §10 (gfx2d).
 
 ## Open decisions left with the owner (map §14)
 

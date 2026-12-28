@@ -1,0 +1,15 @@
+[package]
+name = "stepcore-window"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "StepCore desktop window host (winit + softbuffer) for gfx2d apps"
+[[bin]]
+name = "stepcore-window"
+path = "src/main.rs"
+[dependencies]
+stepcore-abi = { path = "../stepcore-abi" }
+stepcore-rt = { path = "../stepcore-rt" }
+stepcore-gfx = { path = "../stepcore-gfx" }
+winit = "0.30"
+softbuffer = "0.4"

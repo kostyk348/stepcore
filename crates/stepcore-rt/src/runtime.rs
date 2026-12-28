@@ -10,6 +10,7 @@ use stepcore_abi::{
 };
 use stepcore_wasm::{CallOutcome, HostAction, Instance, Module, Trap, Val};
 
+use crate::gfx::GfxSink;
 use crate::host::{
     errno, read_mem, sc, write_mem, HostConfig, HostState, PendingSys, ResumeAction,
 };
@@ -105,6 +106,8 @@ pub struct Runtime {
     pub max_ops: Option<u64>,
     // Replay (step cores): recorded inputs to deliver in order.
     pub replay_inputs: Option<VecDeque<Frame>>,
+    /// gfx2d sink (None = profile not offered by this host).
+    pub gfx: Option<Box<dyn GfxSink>>,
 }
 
 impl Runtime {
@@ -120,7 +123,8 @@ impl Runtime {
         }
         for p in &manifest.profiles {
             let bit = profile_bit(p);
-            if bit.is_none() || (HOST_PROFILES & bit.unwrap()) == 0 {
+            let static_offered = HOST_PROFILES | profile::GFX2D;
+            if bit.is_none() || (static_offered & bit.unwrap()) == 0 {
                 return Err(RtError::Manifest(format!(
                     "required profile '{}' is not offered by this host",
                     p
@@ -198,6 +202,7 @@ impl Runtime {
             step_times_ns: Vec::new(),
             max_ops: opts.max_ops,
             replay_inputs: None,
+            gfx: None,
         })
     }
 
@@ -246,6 +251,21 @@ impl Runtime {
 
     /// Boot handshake: step cores receive IN_BOOT; POSIX modules start on
     /// first pump (crt0 handles startup).
+    /// Attach the gfx2d sink. Must be called before `boot`/`pump` for apps
+    /// that require the `gfx2d` profile.
+    pub fn attach_gfx(&mut self, sink: Box<dyn GfxSink>) {
+        self.gfx = Some(sink);
+    }
+
+    fn offered_profiles(&self) -> u64 {
+        HOST_PROFILES
+            | if self.gfx.is_some() {
+                profile::GFX2D
+            } else {
+                0
+            }
+    }
+
     pub fn boot(&mut self) {
         if self.booted || self.manifest.personality != Personality::Step {
             return;
@@ -254,7 +274,7 @@ impl Runtime {
         let payload = abi::payload_boot(
             ABI_MAJOR,
             ABI_MINOR,
-            HOST_PROFILES,
+            self.offered_profiles(),
             self.manifest.budget_mem_bytes,
             self.manifest.budget_step_us,
         );
@@ -279,12 +299,30 @@ impl Runtime {
         if self.fault.is_some() || self.exit_code.is_some() {
             return self.outcome();
         }
+        self.ensure_required_profiles();
+        if self.fault.is_some() || self.exit_code.is_some() {
+            return self.outcome();
+        }
         if self.manifest.personality == Personality::Step {
             self.pump_step();
         } else {
             self.pump_posix();
         }
         self.outcome()
+    }
+
+    fn ensure_required_profiles(&mut self) {
+        if self.host.cfg.replay {
+            return;
+        }
+        let need_gfx = self.manifest.profiles.iter().any(|p| p == "gfx2d");
+        {
+            if need_gfx && self.gfx.is_none() {
+                self.set_fault(
+                    "E-PROFILE: required profile 'gfx2d' is not offered by this host (headless: pass --gfx; desktop: use the stepcore-window host)",
+                );
+            }
+        }
     }
 
     fn outcome(&self) -> PumpOutcome {
@@ -528,7 +566,46 @@ impl Runtime {
                     };
                     self.cancel_effect(target);
                 }
-                effect::FS_READ
+                effect::GFX_FRAME => {
+                    let cmds = match abi::gfx::decode_gfx_frame(&f.payload) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            self.set_fault(format!("E-ABI: bad GFX_FRAME payload: {}", e));
+                            return;
+                        }
+                    };
+                    if let Some(sink) = self.gfx.as_mut() {
+                        if let Err(e) = sink.draw_frame(&cmds, self.host.clock_ms) {
+                            self.set_fault(format!("E-GFX: {}", e));
+                            return;
+                        }
+                    }
+                    // Without a sink (optional gfx2d) the frame is ignored: degraded mode.
+                }
+                effect::GFX_DESTROY_TEXTURE => {
+                    let handle = match abi::gfx::parse_gfx_destroy_texture(&f.payload) {
+                        Ok(h) => h,
+                        Err(e) => {
+                            self.set_fault(format!(
+                                "E-ABI: bad GFX_DESTROY_TEXTURE payload: {}",
+                                e
+                            ));
+                            return;
+                        }
+                    };
+                    if let Some(sink) = self.gfx.as_mut() {
+                        sink.destroy_texture(handle);
+                    }
+                }
+                effect::GFX_CREATE_TEXTURE => {
+                    if let Err(e) = abi::gfx::parse_gfx_create_texture(&f.payload) {
+                        self.set_fault(format!("E-ABI: bad GFX_CREATE_TEXTURE payload: {}", e));
+                        return;
+                    }
+                    self.enqueue_async(f);
+                }
+                effect::GFX_SIZE
+                | effect::FS_READ
                 | effect::FS_WRITE
                 | effect::FS_STAT
                 | effect::FS_TRUNCATE
@@ -539,49 +616,11 @@ impl Runtime {
                 | effect::SPAWN
                 | effect::STREAM_IN
                 | effect::TTY_SIZE
-                | effect::GFX_FRAME
                 | effect::AUDIO_WRITE => {
-                    if self.host.cfg.replay {
-                        // Replay compares effects; the host does not execute them.
-                        if is_async_kind(f.kind) && f.req_id == 0 {
-                            self.set_fault(format!(
-                                "E-ABI: async effect kind {} with req_id = 0",
-                                f.kind
-                            ));
-                            return;
-                        }
-                        continue;
-                    }
-                    if is_async_kind(f.kind) && f.req_id == 0 {
-                        self.set_fault(format!(
-                            "E-ABI: async effect kind {} with req_id = 0",
-                            f.kind
-                        ));
-                        return;
-                    }
-                    if is_async_kind(f.kind) {
-                        if self.outbox.len() >= self.host.cfg.max_inflight {
-                            self.input_queue.push_back(HostState::reply_err(
-                                f.req_id,
-                                abi::io_err::BACKPRESSURE,
-                            ));
-                            continue;
-                        }
-                        let deadline = self
-                            .host
-                            .clock_ms
-                            .saturating_add(self.host.cfg.effect_timeout_ms);
-                        self.outbox.push_back(OutboxEntry {
-                            frame: f,
-                            deadline_ms: deadline,
-                        });
-                        if self.host.cfg.auto_reply {
-                            self.try_answer_outbox();
-                        }
-                    }
+                    self.enqueue_async(f);
                 }
                 other => {
-                    // Unknown kind: answer UNSUPPORTED if asynchronous, else ignore+log.
+                    // Unknown kind: answer UNSUPPORTED if asynchronous, else ignore.
                     if f.req_id != 0 {
                         self.input_queue
                             .push_back(HostState::reply_err(f.req_id, abi::io_err::UNSUPPORTED));
@@ -590,6 +629,53 @@ impl Runtime {
                     }
                 }
             }
+        }
+    }
+
+    /// Queue an asynchronous effect (outbox + backpressure), or in replay mode
+    /// only apply the gfx resource effects to an attached sink (for snapshots).
+    fn enqueue_async(&mut self, f: Frame) {
+        if is_async_kind(f.kind) && f.req_id == 0 {
+            self.set_fault(format!(
+                "E-ABI: async effect kind {} with req_id = 0",
+                f.kind
+            ));
+            return;
+        }
+        if self.host.cfg.replay {
+            if f.kind == effect::GFX_CREATE_TEXTURE {
+                if let Some(sink) = self.gfx.as_mut() {
+                    if let Ok((h, w, hh, fmt, px)) = abi::gfx::parse_gfx_create_texture(&f.payload)
+                    {
+                        if fmt == abi::gfx::FMT_RGBA8
+                            && h != 0
+                            && w > 0
+                            && hh > 0
+                            && w as u32 <= abi::gfx::MAX_TEX_DIM
+                            && hh as u32 <= abi::gfx::MAX_TEX_DIM
+                        {
+                            let _ = sink.create_texture(h, w, hh, px);
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        if self.outbox.len() >= self.host.cfg.max_inflight {
+            self.input_queue
+                .push_back(HostState::reply_err(f.req_id, abi::io_err::BACKPRESSURE));
+            return;
+        }
+        let deadline = self
+            .host
+            .clock_ms
+            .saturating_add(self.host.cfg.effect_timeout_ms);
+        self.outbox.push_back(OutboxEntry {
+            frame: f,
+            deadline_ms: deadline,
+        });
+        if self.host.cfg.auto_reply {
+            self.try_answer_outbox();
         }
     }
 
@@ -648,6 +734,48 @@ impl Runtime {
                     frame.req_id,
                     abi::payload_tty_size_reply(self.host.cfg.tty_cols, self.host.cfg.tty_rows),
                 )),
+                effect::GFX_SIZE => {
+                    if let Some(sink) = self.gfx.as_ref() {
+                        let (w, h) = sink.size();
+                        Some(HostState::reply_ok(
+                            frame.req_id,
+                            abi::gfx::payload_gfx_size_reply(w, h),
+                        ))
+                    } else {
+                        Some(HostState::reply_err(frame.req_id, abi::io_err::UNSUPPORTED))
+                    }
+                }
+                effect::GFX_CREATE_TEXTURE => {
+                    match abi::gfx::parse_gfx_create_texture(&frame.payload) {
+                        Ok((handle, w, h, fmt, px)) => {
+                            if handle == 0
+                                || w == 0
+                                || h == 0
+                                || fmt != abi::gfx::FMT_RGBA8
+                                || w as u32 > abi::gfx::MAX_TEX_DIM
+                                || h as u32 > abi::gfx::MAX_TEX_DIM
+                            {
+                                Some(HostState::reply_err(frame.req_id, abi::io_err::DENIED))
+                            } else if let Some(sink) = self.gfx.as_mut() {
+                                match sink.create_texture(handle, w, h, px) {
+                                    Ok(()) => Some(HostState::reply_ok(frame.req_id, Vec::new())),
+                                    Err(e) => {
+                                        self.host
+                                            .audit
+                                            .push(format!("gfx_create_texture failed: {}", e));
+                                        Some(HostState::reply_err(
+                                            frame.req_id,
+                                            abi::io_err::DENIED,
+                                        ))
+                                    }
+                                }
+                            } else {
+                                Some(HostState::reply_err(frame.req_id, abi::io_err::UNSUPPORTED))
+                            }
+                        }
+                        Err(e) => Some(self.fault_reply(frame.req_id, e.to_string())),
+                    }
+                }
                 effect::STREAM_IN => match abi::parse_stream_in(&frame.payload) {
                     Ok((_, max)) => {
                         if self.host.stdin_eof || !self.host.stdin.is_empty() {
@@ -665,7 +793,6 @@ impl Runtime {
                 | effect::NET_SEND
                 | effect::NET_RECV
                 | effect::SPAWN
-                | effect::GFX_FRAME
                 | effect::AUDIO_WRITE => {
                     Some(HostState::reply_err(frame.req_id, abi::io_err::UNSUPPORTED))
                 }
@@ -850,6 +977,18 @@ impl Runtime {
         trace: &TraceLog,
         opts: RuntimeOpts,
     ) -> Result<ReplayReport, RtError> {
+        Self::replay_with_gfx(manifest, wasm, trace, opts, None)
+    }
+
+    /// Like `replay`, optionally drawing recorded gfx effects into a sink
+    /// (used to reproduce PNG snapshots deterministically).
+    pub fn replay_with_gfx(
+        manifest: &Manifest,
+        wasm: &[u8],
+        trace: &TraceLog,
+        opts: RuntimeOpts,
+        gfx: Option<Box<dyn GfxSink>>,
+    ) -> Result<ReplayReport, RtError> {
         let mut recorded_inputs: VecDeque<Frame> = VecDeque::new();
         let mut recorded_effects: Vec<Frame> = Vec::new();
         let inputs_total = trace
@@ -876,6 +1015,7 @@ impl Runtime {
         o.host.replay = true;
         o.host.auto_reply = false;
         let mut rt = Runtime::new(manifest, wasm, o)?;
+        rt.gfx = gfx;
         let mut consumed = 0usize;
         match manifest.personality {
             Personality::Step => {
@@ -996,9 +1136,22 @@ impl PendingSys {
 }
 
 fn is_async_kind(kind: u16) -> bool {
-    !matches!(
+    matches!(
         kind,
-        effect::LOG | effect::EXIT | effect::CANCEL | effect::STREAM_OUT
+        effect::FS_READ
+            | effect::FS_WRITE
+            | effect::FS_STAT
+            | effect::FS_TRUNCATE
+            | effect::FS_LIST
+            | effect::NET_CONNECT
+            | effect::NET_SEND
+            | effect::NET_RECV
+            | effect::SPAWN
+            | effect::STREAM_IN
+            | effect::TTY_SIZE
+            | effect::GFX_CREATE_TEXTURE
+            | effect::GFX_SIZE
+            | effect::AUDIO_WRITE
     )
 }
 

@@ -60,9 +60,12 @@ KEY_DEL=0x110008, KEY_HOME=0x110009, KEY_END=0x11000A, KEY_PGUP=0x11000B, KEY_PG
 | 12 | `EFF_STREAM_OUT` | `fd:u8, bytes...` | sync (console/app stdout; `fd` 1 or 2) |
 | 13 | `EFF_STREAM_IN` | `fd:u8, max_len:u32` | `IN_IO_OK` = bytes (`len=0` means EOF) |
 | 14 | `EFF_TTY_SIZE` | empty | `IN_IO_OK` = `cols:u16, rows:u16` |
-| 15 | `EFF_GFX_FRAME` | reserved (command buffer, map §7) | sync |
+| 15 | `EFF_GFX_FRAME` | gfx2d command buffer (§10.1) | sync (`req_id=0`) |
 | 16 | `EFF_AUDIO_WRITE` | reserved | reserved |
 | 17 | `EFF_FS_TRUNCATE` | `path_len:u16, path, size:u64` | `IN_IO_OK` (empty) |
+| 18 | `EFF_GFX_CREATE_TEXTURE` | `handle:u32, w:u16, h:u16, fmt:u8 (=1 RGBA8), pixels:w*h*4` | `IN_IO_OK` (empty) or `IN_IO_ERR` |
+| 19 | `EFF_GFX_DESTROY_TEXTURE` | `handle:u32` | sync (`req_id=0`), no reply |
+| 20 | `EFF_GFX_SIZE` | empty | `IN_IO_OK` = `w:u32, h:u32` (viewport size) |
 
 Rules every host and runtime must implement (map §4.3):
 
@@ -209,9 +212,57 @@ effects stream per step; the comparison digest is FNV-1a 64 over the concatenate
 The host starts it at 0 and advances it only through explicit ticks. Therefore wall-clock
 time never leaks into a core, and a trace replays identically on any machine.
 
-## 10. Not in MVP (reserved, must fail with a readable error)
+## 10. gfx2d — graphics command buffer
+
+Profile bit 1 (`gfx2d`). A module that requires `gfx2d` starts only on a host that
+provides a graphics sink (software renderer in the headless host with `--gfx`, or the
+desktop window host); otherwise startup is refused with a readable error. If `gfx2d`
+is in `optional_profiles`, the app must work (degraded) without graphics effects.
+
+### 10.1 `EFF_GFX_FRAME` payload
+
+```
+frame = [cmd_count:u32] cmd...
+cmd   = [op:u16][flags:u16][len:u32][payload:len bytes]
+```
+
+Max frame payload `GFX_FRAME_CAP = 262144` bytes, `cmd_count <= 4096`. Unknown ops,
+truncated commands and payloads with the wrong length are an `E-ABI` fault.
+Colors are `u32` little-endian = `R | G<<8 | B<<16 | A<<24` (alpha 255 = opaque).
+
+| op | name | payload |
+|----|------|---------|
+| 1 | `GFX_CLEAR` | `r:u8, g:u8, b:u8, a:u8` (4 bytes) — fill the whole framebuffer |
+| 2 | `GFX_RECT` | `x:i32, y:i32, w:i32, h:i32, color:u32` (20 bytes) — filled, alpha-blended |
+| 3 | `GFX_SPRITE` | `tex:u32, src_x:i32, src_y:i32, src_w:i32, src_h:i32, dst_x:i32, dst_y:i32, dst_w:i32, dst_h:i32, tint:u32, flags:u32` (44 bytes). Nearest-neighbour scaling; `src_w==0||src_h==0` means the whole texture; `flags & 1` = multiply RGB by `tint`; source alpha blended over destination |
+| 4 | `GFX_TEXT` | `x:i32, y:i32, color:u32, scale:i32, len:u32, utf8[len bytes]` — built-in 8x16 bitmap font (ASCII 32..126; other chars drawn as `?`), `scale` clamped to 1..16, alpha-blended |
+| 5 | `GFX_PRESENT` | empty — the frame is complete and is shown; must be the last op that matters |
+
+Commands execute in order on the current framebuffer. A frame without `GFX_PRESENT`
+changes the back buffer but is never shown. `EFF_GFX_FRAME` is synchronous.
+
+### 10.2 Textures
+
+- `EFF_GFX_CREATE_TEXTURE` (async, `req_id != 0`): `handle != 0`,
+  `1 <= w,h <= 1024`, `fmt == 1` (RGBA8), `payload_len == 12 + w*h*4`.
+  Re-using an existing handle replaces the texture. Budget/limit violation →
+  `IN_IO_ERR(denied)`; no graphics sink → `IN_IO_ERR(unsupported)`.
+- `EFF_GFX_DESTROY_TEXTURE` (sync): frees the handle; unknown handle is a no-op.
+- `EFF_GFX_SIZE` (async): host answers the current viewport size.
+
+Default viewport in the headless host: 640x480 (override with `--gfx-size WxH`).
+
+### 10.3 Determinism
+
+The software renderer (`crates/stepcore-gfx`) is integer-only: nearest sampling, integer
+tint multiply `(c * t) / 255`, source-over alpha blend with integer rounding, fixed 8x16
+font asset. `EFF_GFX_FRAME` payloads are part of the trace, so a replay reproduces the
+same frame packets; a saved PNG snapshot from replay is byte-identical to the live run.
+
+## 11. Not in MVP (reserved, must fail with a readable error)
 
 `fork()` (ENOSYS per the map §9), `ptrace`, `/proc`, executable `mmap`, dynamic linking,
-JIT in the guest, net effects, spawn, offscreen shaders, audio, gfx command buffer,
-Android/Vita/desktop GUI hosts. Effect kinds 5, 6, 7, 8, 9, 15, 16 and input kinds 5, 6, 9 (17 is implemented for fopen "w")
-are reserved and must be rejected by hosts (`IN_IO_ERR(unsupported)`) until an ADR enables them.
+JIT in the guest, net effects, spawn, offscreen shaders, audio, Android/Vita hosts.
+Effect kinds 5, 6, 7, 8, 9, 16 and input kinds 5, 6, 9 are reserved and must be rejected by
+hosts (`IN_IO_ERR(unsupported)`) until an ADR enables them. gfx2d (kinds 15, 18, 19, 20)
+is specified in §10; 3D (`gfx3d`, profile bit 2) is not implemented.

@@ -7,17 +7,19 @@ the pieces fit. The normative wire contract is [`docs/ABI.md`](ABI.md).
 ## Layers as built
 
 ```
-apps:  hello-step (step core)   kilo (POSIX)   game2048 (POSIX)
-            |                       |
-sdk:   stepcore_sdk.h          libc-shim (C) + crt0
-            |                       |
-ABI:   input_frame / effects_stream / manifest.json      (crates/stepcore-abi)
-            |                       |
-runtime:  step machine  |  POSIX machine (continuation on blocking syscalls)   (crates/stepcore-rt)
-            |                       |
+apps:  hello-step, breakout, mandel (step cores incl. gfx2d)   kilo, game2048 (POSIX)
+            |                                                          |
+sdk:   stepcore_sdk.h, gfx2d/stepcore_gfx.h                    libc-shim (C) + crt0
+            |                                                          |
+ABI:   input_frame / effects_stream / manifest.json / gfx frame     (crates/stepcore-abi)
+            |                                                          |
+runtime:  step machine + gfx2d sink  |  POSIX machine (suspend on syscalls)   (crates/stepcore-rt)
+            |                                                          |
 wasm:  zero-dependency continuable WebAssembly MVP interpreter (crates/stepcore-wasm)
             |
-host:  headless host CLI `stepcore` (run / replay / budget / demo)   (crates/stepcore-cli)
+hosts: headless CLI `stepcore` (run/replay/budget/demo/--gfx/--shot)  (crates/stepcore-cli)
+       desktop window host `stepcore-window` (winit+softbuffer)       (crates/stepcore-window)
+       software renderer + PNG codec                                  (crates/stepcore-gfx)
 ```
 
 Rules from the map that the MVP enforces in code:
@@ -71,9 +73,9 @@ Rules from the map that the MVP enforces in code:
 
 | Map stage | Status |
 |---|---|
-| 0. ABI + headless + conformance + hello-step | **done** (this repo) |
+| 0. ABI + headless + conformance + hello-step | **done** |
+| 1. Desktop GUI host, gfx2d | **done for 2D**: command buffer (`docs/ABI.md §10`), software renderer `stepcore-gfx`, window host `stepcore-window` (winit+softbuffer, the only crate with external deps), gfx2d apps `breakout` (game) and `mandel` (utility); no audio, no gamepad, no resize |
 | 2. libc-shim + first rebuilds | **done for the console slice**: kilo, 2048, hello-step; no BusyBox/Lua yet, no spawn/network |
-| 1. Desktop GUI host, gfx2d | not started; gfx effect kinds reserved |
 | 3-6. Android, Vita, gfx3d/SDL, package repo | not started |
 
 Explicitly not supported (reserved kinds answer `unsupported` / `ENOSYS`): `fork` (map §9),

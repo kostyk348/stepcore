@@ -110,6 +110,59 @@ check "2048 no fault" $? "$OUT"
 grep -q "MATCH" "$TMP/replay-2048.out"
 check "2048 replay MATCH" $? "$(cat "$TMP/replay-2048.out")"
 
+# --- 5. gfx2d: breakout game + mandelbrot utility (headless software renderer) ---
+mkdir -p "$TMP/gfx-br" "$TMP/gfx-md"
+cat > "$TMP/breakout.script" <<'EOF'
+tick 16
+tick 16
+key space
+tick 16
+key right
+tick 16
+key left
+tick 16
+EOF
+OUT="$("$BIN" run dist/breakout.wasm --gfx --shot "$TMP/br.png" --script "$TMP/breakout.script" --sandbox "$TMP/gfx-br" --trace "$TMP/br.sctrace" --json 2>&1)"
+echo "$OUT" | grep -q '"gfx":true'
+check "breakout: gfx sink active" $? "$OUT"
+echo "$OUT" | grep -q '"fault":null'
+check "breakout: no fault" $? "$OUT"
+echo "$OUT" | grep -qE '"frames_presented":[1-9]'
+check "breakout: frames presented" $? "$OUT"
+[ -s "$TMP/br.png" ]
+check "breakout: PNG snapshot written" $? "missing $TMP/br.png"
+"$BIN" run dist/breakout.wasm --gfx --shot "$TMP/br-replaypng.png" --script "$TMP/breakout.script" --sandbox "$TMP/gfx-br2" --json >/dev/null 2>&1
+cmp -s "$TMP/br.png" "$TMP/br-replaypng.png"
+check "breakout: second run produces byte-identical PNG (determinism)" $? "PNG bytes differ"
+"$BIN" replay dist/breakout.wasm --trace "$TMP/br.sctrace" --sandbox "$TMP/replay-br" --gfx --shot "$TMP/br-replay.png" > "$TMP/replay-br.out"
+grep -q "MATCH" "$TMP/replay-br.out"
+check "breakout: trace replay MATCH" $? "$(cat "$TMP/replay-br.out")"
+cmp -s "$TMP/br.png" "$TMP/br-replay.png"
+check "breakout: replay reproduces byte-identical PNG snapshot" $? "replay PNG differs from live PNG"
+
+# requiring gfx2d without a gfx sink must refuse with E-PROFILE, not crash
+OUT="$("$BIN" run dist/breakout.wasm --script "$TMP/breakout.script" --sandbox "$TMP/gfx-br3" --json 2>/dev/null)"
+RC=$?
+if [ "$RC" -ne 0 ] && echo "$OUT" | grep -q "E-PROFILE"; then R=0; else R=1; fi
+check "breakout: --gfx missing -> E-PROFILE refusal" $R "rc=$RC out=$OUT"
+
+cat > "$TMP/mandel.script" <<'EOF'
+tick 16
+key right
+key +
+key q
+EOF
+OUT="$("$BIN" run dist/mandel.wasm --gfx --shot "$TMP/md.png" --script "$TMP/mandel.script" --sandbox "$TMP/gfx-md" --trace "$TMP/md.sctrace" --json)"
+echo "$OUT" | grep -q '"exit":0'
+check "mandel: exits 0 on q" $? "$OUT"
+echo "$OUT" | grep -qE '"frames_presented":[2-9]'
+check "mandel: re-rendered frames presented" $? "$OUT"
+[ -s "$TMP/md.png" ]
+check "mandel: PNG snapshot written" $? "missing $TMP/md.png"
+"$BIN" replay dist/mandel.wasm --trace "$TMP/md.sctrace" --sandbox "$TMP/replay-md" --gfx > "$TMP/replay-md.out"
+grep -q "MATCH" "$TMP/replay-md.out"
+check "mandel: trace replay MATCH" $? "$(cat "$TMP/replay-md.out")"
+
 # --- 4. budget report --------------------------------------------------------
 "$BIN" budget dist/hello-step.wasm --script "$TMP/hello.script" --sandbox "$TMP/budget-hello" --json > "$TMP/budget.json"
 grep -q '"host_allocs_per_step"' "$TMP/budget.json"

@@ -5,10 +5,12 @@ members = [
   "crates/stepcore-wasm",
   "crates/stepcore-rt",
   "crates/stepcore-cli",
+  "crates/stepcore-gfx",
+  "crates/stepcore-window",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 license = "MIT"
 authors = ["Forgessa"]
