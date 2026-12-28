@@ -1,0 +1,16 @@
+PASS hello-step: no fault
+PASS hello-step: logs carry tick/key/text lines
+PASS hello-step: FS_WRITE effects landed in sandbox hello.log
+PASS hello-step: two runs produce byte-identical traces (determinism)
+PASS hello-step: trace replay matches
+PASS kilo: exits cleanly after Ctrl-S Ctrl-Q
+PASS kilo: edited file saved as expected
+PASS kilo: screen shows the edited text
+PASS kilo: console output non-empty
+PASS kilo: trace replay matches (no sandbox needed)
+PASS 2048: moves accepted, quits on q+y
+PASS 2048: screen renders the board
+PASS 2048: printed the board (output non-empty)
+PASS 2048: trace replay matches
+budget hello-step: steps=7 effects=10 step_p50=21.00us step_p99=50.13us host_allocs=298 (42.57/step) mem_peak=20 pages module=4132 bytes rss=5600 kB
+14/14 checks passed

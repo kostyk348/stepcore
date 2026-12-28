@@ -1,0 +1,6 @@
+[package]
+name = "stepcore-wasm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Zero-dependency WebAssembly MVP interpreter with suspend/resume for StepCore"

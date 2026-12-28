@@ -1,0 +1,13 @@
+[package]
+name = "stepcore-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "stepcore command line: headless host, replay, budgets, conformance, demo"
+[[bin]]
+name = "stepcore"
+path = "src/main.rs"
+[dependencies]
+stepcore-abi = { path = "../stepcore-abi" }
+stepcore-rt = { path = "../stepcore-rt" }
+stepcore-wasm = { path = "../stepcore-wasm" }

@@ -1,0 +1,12 @@
+{
+  "name": "hello-step",
+  "version": "0.1.0",
+  "abi": "1.0",
+  "personality": "step",
+  "entry": "dist/hello-step.wasm",
+  "profiles": ["core"],
+  "optional_profiles": [],
+  "allow_paths": ["."],
+  "allow_net": [],
+  "budget": { "mem_bytes": 4194304, "step_us": 1000 }
+}

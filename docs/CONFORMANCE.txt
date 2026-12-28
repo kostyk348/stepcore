@@ -1,0 +1,18 @@
+PASS hello-step no fault
+PASS hello-step trace written
+PASS hello-step FS_WRITE landed in hello.log
+PASS hello-step hello.log has tick 1
+PASS hello-step traces byte-identical across runs
+PASS hello-step replay MATCH
+PASS tampered trace rejected
+PASS kilo exit 0
+PASS kilo no fault
+PASS kilo saved edited file
+PASS kilo screen snapshot has edited text
+PASS kilo replay MATCH
+PASS 2048 exit 0
+PASS 2048 no fault
+PASS 2048 replay MATCH
+PASS budget report JSON generated
+---
+16 passed, 0 failed

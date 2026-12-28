@@ -1,0 +1,37 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang (wasm32 target) and lld
+        run: sudo apt-get update && sudo apt-get install -y clang lld
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Format check
+        run: cargo fmt --all -- --check
+
+      - name: Test workspace (Rust crates)
+        run: cargo test --workspace
+
+      - name: Rebuild wasm apps from source (clang -> wasm32)
+        run: bash tools/build-apps.sh
+
+      - name: Build release CLI
+        run: cargo build --release --locked
+
+      - name: End-to-end demo (hello-step, kilo, 2048, deterministic replay)
+        run: ./target/release/stepcore demo
+
+      - name: Conformance scripts
+        run: bash tests/conformance.sh ./target/release/stepcore

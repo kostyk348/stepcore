@@ -1,0 +1,12 @@
+{
+  "name": "game2048",
+  "version": "0.1.0",
+  "abi": "1.0",
+  "personality": "posix",
+  "entry": "dist/game2048.wasm",
+  "profiles": ["core"],
+  "optional_profiles": [],
+  "allow_paths": ["."],
+  "allow_net": [],
+  "budget": { "mem_bytes": 16777216, "step_us": 16000 }
+}

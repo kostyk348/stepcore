@@ -1,0 +1,5 @@
+/target
+**/*.swp
+*.sctrace
+/stepcore-demo-*
+.DS_Store

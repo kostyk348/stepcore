@@ -1,0 +1,6 @@
+[package]
+name = "stepcore-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "StepCore ABI 1.0 wire formats: input frames, effect streams, manifest, trace logs"

@@ -1,0 +1,19 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/stepcore-abi",
+  "crates/stepcore-wasm",
+  "crates/stepcore-rt",
+  "crates/stepcore-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["Forgessa"]
+
+[profile.release]
+panic = "abort"
+lto = true
+codegen-units = 1

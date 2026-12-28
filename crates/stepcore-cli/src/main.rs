@@ -1,0 +1,1022 @@
+//! stepcore CLI: headless host for StepCore modules (run, replay, budget, demo).
+
+mod screen;
+mod script;
+
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use screen::Screen;
+use script::{key_to_bytes, key_to_code, parse_script, Cmd};
+
+use stepcore_abi::{Manifest, Personality, TraceLog};
+use stepcore_rt::{HostConfig, PumpOutcome, ReplayReport, Runtime, RuntimeOpts};
+
+// ---- counting allocator (budget measurement) -------------------------------
+
+static ALLOCS: AtomicU64 = AtomicU64::new(0);
+
+struct CountingAlloc;
+
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        System.alloc(layout)
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        System.dealloc(ptr, layout)
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        System.alloc_zeroed(layout)
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
+        System.realloc(ptr, layout, new_size)
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAlloc = CountingAlloc;
+
+fn allocs() -> u64 {
+    ALLOCS.load(Ordering::Relaxed)
+}
+
+// ---- app loading ------------------------------------------------------------
+
+struct App {
+    manifest: Manifest,
+    wasm: Vec<u8>,
+    #[allow(dead_code)]
+    base_dir: PathBuf,
+}
+
+fn load_app(path: &str) -> Result<App, String> {
+    let p = Path::new(path);
+    let (manifest_path, base_dir, entry_override) = if p.is_dir() {
+        (p.join("manifest.json"), p.to_path_buf(), None)
+    } else if p.extension().map(|e| e == "wasm").unwrap_or(false) {
+        let dir = p.parent().unwrap_or(Path::new(".")).to_path_buf();
+        let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or("app");
+        let cand1 = dir.join(format!("{}.manifest.json", stem));
+        let cand2 = dir.join("manifest.json");
+        let mp = if cand1.exists() { cand1 } else { cand2 };
+        (mp, dir, Some(p.to_path_buf()))
+    } else {
+        return Err(format!(
+            "app path '{}' is neither a directory nor a .wasm file",
+            path
+        ));
+    };
+    let text = fs::read_to_string(&manifest_path)
+        .map_err(|e| format!("cannot read {}: {}", manifest_path.display(), e))?;
+    let manifest = Manifest::parse_json(&text)
+        .map_err(|e| format!("manifest {}: {}", manifest_path.display(), e))?;
+    manifest
+        .validate()
+        .map_err(|e| format!("manifest invalid: {}", e))?;
+    let wasm_path = match entry_override {
+        Some(p) => p,
+        None => base_dir.join(&manifest.entry),
+    };
+    let wasm =
+        fs::read(&wasm_path).map_err(|e| format!("cannot read {}: {}", wasm_path.display(), e))?;
+    Ok(App {
+        manifest,
+        wasm,
+        base_dir,
+    })
+}
+
+// ---- scenario runner --------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct RunOut {
+    exit: Option<i32>,
+    fault: Option<String>,
+    trace: TraceLog,
+    logs: Vec<(u8, String)>,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+    steps: u64,
+    step_times_ns: Vec<u64>,
+    effects: u64,
+    allocs: u64,
+    memory_peak_pages: u32,
+    waiting_stdin: bool,
+    screen: String,
+    total_wall_ns: u128,
+}
+
+fn run_script(
+    app: &App,
+    script_text: &str,
+    sandbox: &Path,
+    cfg: HostConfig,
+    max_ops: Option<u64>,
+    extra_args: &[String],
+    print_logs: bool,
+) -> Result<RunOut, String> {
+    let cmds = parse_script(script_text)?;
+    let tty_cols = cfg.tty_cols as usize;
+    let tty_rows = cfg.tty_rows as usize;
+    let mut args = vec![app.manifest.name.clone()];
+    args.extend(extra_args.iter().cloned());
+    for c in &cmds {
+        if let Cmd::Arg(a) = c {
+            args.push(a.clone());
+        }
+    }
+    fs::create_dir_all(sandbox).map_err(|e| format!("sandbox {}: {}", sandbox.display(), e))?;
+    let mut opts = RuntimeOpts::new(sandbox.to_path_buf());
+    opts.args = args;
+    opts.max_ops = max_ops;
+    opts.host = cfg;
+
+    let t_wall = std::time::Instant::now();
+    let mut rt = Runtime::new(&app.manifest, &app.wasm, opts).map_err(|e| e.to_string())?;
+    let allocs0 = allocs();
+    let mut printed_logs = 0usize;
+    let mut memory_peak_pages = rt.inst.memory_pages();
+
+    macro_rules! flush_logs {
+        () => {
+            if print_logs {
+                while printed_logs < rt.host.logs.len() {
+                    let (lvl, msg) = &rt.host.logs[printed_logs];
+                    println!("[log:{}] {}", lvl, msg);
+                    printed_logs += 1;
+                }
+            }
+        };
+    }
+
+    macro_rules! pump_once {
+        () => {{
+            let o: PumpOutcome = rt.pump();
+            let p = rt.inst.memory_pages();
+            if p > memory_peak_pages {
+                memory_peak_pages = p;
+            }
+            flush_logs!();
+            o
+        }};
+    }
+
+    rt.boot();
+    let _ = pump_once!();
+
+    for cmd in &cmds {
+        if rt.is_done() {
+            break;
+        }
+        match cmd {
+            Cmd::Arg(_) => continue,
+            Cmd::Bytes(bytes) => {
+                if app.manifest.personality == Personality::Posix {
+                    rt.feed_stdin(bytes);
+                } else {
+                    rt.push_text(&String::from_utf8_lossy(bytes));
+                }
+            }
+            Cmd::Key(name) => {
+                if app.manifest.personality == Personality::Posix {
+                    if let Some(b) = key_to_bytes(name) {
+                        rt.feed_stdin(&b);
+                    } else {
+                        rt.feed_stdin(name.as_bytes());
+                    }
+                } else {
+                    let code = key_to_code(name).unwrap_or('?' as u32);
+                    rt.push_key(code, 0);
+                }
+            }
+            Cmd::Tick(ms) => rt.advance_tick(*ms),
+            Cmd::Eof => rt.stdin_eof(),
+            Cmd::Pressure(l) => rt.push_budget_pressure(*l),
+            Cmd::Lifecycle(e) => rt.push_lifecycle(*e),
+        }
+        let _ = pump_once!();
+    }
+    // final drain
+    for _ in 0..8 {
+        if rt.is_done() {
+            break;
+        }
+        let before = rt.steps;
+        let _ = pump_once!();
+        if rt.steps == before {
+            break;
+        }
+    }
+
+    let allocs_used = allocs().saturating_sub(allocs0);
+    let wall = t_wall.elapsed().as_nanos();
+    let stdout = rt.host.stdout.clone();
+    let mut scr = Screen::new(tty_cols, tty_rows);
+    scr.feed(&stdout);
+    let mut out = RunOut {
+        exit: rt.exit_code,
+        fault: rt.fault.clone(),
+        trace: rt.host.trace.clone(),
+        logs: rt.host.logs.clone(),
+        stdout,
+        stderr: rt.host.stderr.clone(),
+        steps: rt.steps,
+        step_times_ns: rt.step_times_ns.clone(),
+        effects: rt.host.effects_count,
+        allocs: allocs_used,
+        memory_peak_pages,
+        waiting_stdin: rt.waiting_for_stdin(),
+        screen: String::new(),
+        total_wall_ns: wall,
+    };
+    out.screen = scr.snapshot();
+    Ok(out)
+}
+
+fn print_out_json(o: &RunOut) {
+    let esc = |s: &str| -> String {
+        let mut r = String::new();
+        for ch in s.chars() {
+            match ch {
+                '"' => r.push_str("\\\""),
+                '\\' => r.push_str("\\\\"),
+                '\n' => r.push_str("\\n"),
+                '\r' => r.push_str("\\r"),
+                '\t' => r.push_str("\\t"),
+                c if (c as u32) < 0x20 => r.push_str(&format!("\\u{:04x}", c as u32)),
+                c => r.push(c),
+            }
+        }
+        r
+    };
+    let logs: Vec<String> = o
+        .logs
+        .iter()
+        .map(|(l, m)| format!("{{\"level\":{},\"msg\":\"{}\"}}", l, esc(m)))
+        .collect();
+    println!(
+        "{{\"exit\":{},\"fault\":{},\"steps\":{},\"effects\":{},\"logs\":[{}],\"stdout_bytes\":{},\"stderr_bytes\":{},\"trace_digest\":\"{}\",\"screen\":\"{}\",\"waiting_stdin\":{}}}",
+        o.exit.map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
+        o.fault.as_ref().map(|f| format!("\"{}\"", esc(f))).unwrap_or_else(|| "null".into()),
+        o.steps,
+        o.effects,
+        logs.join(","),
+        o.stdout.len(),
+        o.stderr.len(),
+        stepcore_abi::hex64(o.trace.effects_digest()),
+        esc(&o.screen),
+        o.waiting_stdin
+    );
+}
+
+// ---- percentiles / budget ---------------------------------------------------
+
+fn percentile(sorted: &[u64], p: f64) -> u64 {
+    if sorted.is_empty() {
+        return 0;
+    }
+    let idx = ((sorted.len() as f64 - 1.0) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn rss_kb() -> u64 {
+    if let Ok(s) = fs::read_to_string("/proc/self/status") {
+        for line in s.lines() {
+            if let Some(rest) = line.strip_prefix("VmRSS:") {
+                if let Some(num) = rest.split_whitespace().next() {
+                    return num.parse().unwrap_or(0);
+                }
+            }
+        }
+    }
+    0
+}
+
+fn cmd_budget(args: &[String]) -> i32 {
+    let mut app_path: Option<String> = None;
+    let mut script_file: Option<String> = None;
+    let mut sandbox: Option<String> = None;
+    let mut runs: usize = 1;
+    let mut json = false;
+    let mut extra_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--script" => {
+                i += 1;
+                script_file = args.get(i).cloned();
+            }
+            "--sandbox" => {
+                i += 1;
+                sandbox = args.get(i).cloned();
+            }
+            "--runs" => {
+                i += 1;
+                runs = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(1).max(1);
+            }
+            "--arg" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    extra_args.push(v.clone());
+                }
+            }
+            "--json" => json = true,
+            s if s.starts_with("--") => {
+                eprintln!("unknown flag {}", s);
+                return 2;
+            }
+            s => app_path = Some(s.to_string()),
+        }
+        i += 1;
+    }
+    let app_path = match app_path {
+        Some(p) => p,
+        None => {
+            eprintln!(
+                "usage: stepcore budget <app> --script FILE [--sandbox DIR] [--runs N] [--json]"
+            );
+            return 2;
+        }
+    };
+    let app = match load_app(&app_path) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    let script = match &script_file {
+        Some(f) => match fs::read_to_string(f) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading script {}: {}", f, e);
+                return 2;
+            }
+        },
+        None => String::new(),
+    };
+    let tmp_root = std::env::temp_dir().join(format!("stepcore-budget-{}", std::process::id()));
+    let sandbox = sandbox
+        .map(PathBuf::from)
+        .unwrap_or_else(|| tmp_root.join("sandbox"));
+
+    let mut step_times: Vec<u64> = Vec::new();
+    let mut steps = 0u64;
+    let mut effects = 0u64;
+    let mut total_allocs = 0u64;
+    let mut wall_ns = 0u128;
+    let mut mem_peak = 0u32;
+    let mut exit = None;
+    let mut fault: Option<String> = None;
+    for r in 0..runs {
+        let run_sandbox = if runs > 1 {
+            tmp_root.join(format!("sandbox-{}", r))
+        } else {
+            sandbox.clone()
+        };
+        match run_script(
+            &app,
+            &script,
+            &run_sandbox,
+            HostConfig::default(),
+            None,
+            &extra_args,
+            false,
+        ) {
+            Ok(o) => {
+                step_times.extend(o.step_times_ns.iter().copied());
+                steps += o.steps;
+                effects += o.effects;
+                total_allocs += o.allocs;
+                wall_ns += o.total_wall_ns;
+                mem_peak = mem_peak.max(o.memory_peak_pages);
+                exit = o.exit;
+                fault = o.fault;
+            }
+            Err(e) => {
+                eprintln!("error: {}", e);
+                return 2;
+            }
+        }
+    }
+    step_times.sort_unstable();
+    let p50 = percentile(&step_times, 0.50) as f64 / 1000.0;
+    let p99 = percentile(&step_times, 0.99) as f64 / 1000.0;
+    let max_t = step_times.last().copied().unwrap_or(0) as f64 / 1000.0;
+    let mean = if step_times.is_empty() {
+        0.0
+    } else {
+        step_times.iter().sum::<u64>() as f64 / step_times.len() as f64 / 1000.0
+    };
+    let allocs_per_step = if steps > 0 {
+        total_allocs as f64 / steps as f64
+    } else {
+        0.0
+    };
+    let rss = rss_kb();
+    let module_size = app.wasm.len();
+    if json {
+        println!(
+            "{{\"app\":\"{}\",\"runs\":{},\"module_bytes\":{},\"steps\":{},\"effects\":{},\"step_us\":{{\"mean\":{:.3},\"p50\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\"host_allocs\":{},\"host_allocs_per_step\":{:.3},\"guest_mem_peak_pages\":{},\"guest_mem_peak_bytes\":{},\"rss_kb\":{},\"wall_ms\":{:.2},\"exit\":{},\"fault\":{}}}",
+            app.manifest.name,
+            runs,
+            module_size,
+            steps,
+            effects,
+            mean,
+            p50,
+            p99,
+            max_t,
+            total_allocs,
+            allocs_per_step,
+            mem_peak,
+            mem_peak as u64 * 65536,
+            rss,
+            wall_ns as f64 / 1e6,
+            exit.map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
+            fault.as_ref().map(|f| format!("\"{}\"", f.replace('"', "\\\""))).unwrap_or_else(|| "null".into()),
+        );
+    } else {
+        println!("budget report for {}", app.manifest.name);
+        println!("  module size          {} bytes", module_size);
+        println!("  steps                {}", steps);
+        println!("  effects              {}", effects);
+        println!("  step time mean       {:.3} us", mean);
+        println!("  step time p50        {:.3} us", p50);
+        println!("  step time p99        {:.3} us", p99);
+        println!("  step time max        {:.3} us", max_t);
+        println!(
+            "  host allocs          {} total, {:.3} per step",
+            total_allocs, allocs_per_step
+        );
+        println!(
+            "  guest memory peak    {} pages ({} bytes)",
+            mem_peak,
+            mem_peak as u64 * 65536
+        );
+        println!("  host RSS             {} kB", rss);
+        println!(
+            "  wall time            {:.2} ms ({} run(s))",
+            wall_ns as f64 / 1e6,
+            runs
+        );
+        println!(
+            "  exit                 {}",
+            exit.map(|c| c.to_string()).unwrap_or_else(|| "idle".into())
+        );
+        if let Some(f) = &fault {
+            println!("  fault                {}", f);
+        }
+    }
+    if fault.is_some() {
+        1
+    } else {
+        0
+    }
+}
+
+// ---- replay -----------------------------------------------------------------
+
+fn cmd_replay(args: &[String]) -> i32 {
+    let mut app_path: Option<String> = None;
+    let mut trace_file: Option<String> = None;
+    let mut sandbox: Option<String> = None;
+    let mut json = false;
+    let mut extra_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--trace" => {
+                i += 1;
+                trace_file = args.get(i).cloned();
+            }
+            "--sandbox" => {
+                i += 1;
+                sandbox = args.get(i).cloned();
+            }
+            "--arg" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    extra_args.push(v.clone());
+                }
+            }
+            "--json" => json = true,
+            s if s.starts_with("--") => {
+                eprintln!("unknown flag {}", s);
+                return 2;
+            }
+            s => app_path = Some(s.to_string()),
+        }
+        i += 1;
+    }
+    let (app_path, trace_file) = match (app_path, trace_file) {
+        (Some(a), Some(t)) => (a, t),
+        _ => {
+            eprintln!("usage: stepcore replay <app> --trace FILE");
+            return 2;
+        }
+    };
+    let app = match load_app(&app_path) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    let bytes = match fs::read(&trace_file) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("error reading trace {}: {}", trace_file, e);
+            return 2;
+        }
+    };
+    let trace = match TraceLog::decode(&bytes) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("trace decode error: {}", e);
+            return 2;
+        }
+    };
+    let sandbox = sandbox
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("stepcore-replay-sandbox"));
+    let mut opts = RuntimeOpts::new(sandbox);
+    opts.args = extra_args;
+    match Runtime::replay(&app.manifest, &app.wasm, &trace, opts) {
+        Ok(r) => {
+            print_replay_report(&app.manifest.name, &r, json);
+            if r.matched {
+                0
+            } else {
+                1
+            }
+        }
+        Err(e) => {
+            eprintln!("replay error: {}", e);
+            2
+        }
+    }
+}
+
+fn print_replay_report(name: &str, r: &ReplayReport, json: bool) {
+    if json {
+        println!(
+            "{{\"app\":\"{}\",\"matched\":{},\"inputs_consumed\":{},\"inputs_total\":{},\"effects_generated\":{},\"effects_recorded\":{},\"generated_digest\":\"{}\",\"recorded_digest\":\"{}\",\"first_mismatch\":{}}}",
+            name,
+            r.matched,
+            r.inputs_consumed,
+            r.inputs_total,
+            r.effects_generated,
+            r.effects_recorded,
+            stepcore_abi::hex64(r.generated_digest),
+            stepcore_abi::hex64(r.recorded_digest),
+            r.first_mismatch
+                .as_ref()
+                .map(|m| format!("\"{}\"", m.replace('"', "\\\"")))
+                .unwrap_or_else(|| "null".into())
+        );
+    } else {
+        println!(
+            "replay {}: {} (inputs {}/{}, effects {}/{})",
+            name,
+            if r.matched { "MATCH" } else { "MISMATCH" },
+            r.inputs_consumed,
+            r.inputs_total,
+            r.effects_generated,
+            r.effects_recorded
+        );
+        println!(
+            "  generated digest {} recorded digest {}",
+            stepcore_abi::hex64(r.generated_digest),
+            stepcore_abi::hex64(r.recorded_digest)
+        );
+        if let Some(m) = &r.first_mismatch {
+            println!("  first mismatch: {}", m);
+        }
+    }
+}
+
+// ---- run --------------------------------------------------------------------
+
+fn cmd_run(args: &[String]) -> i32 {
+    let mut app_path: Option<String> = None;
+    let mut script_file: Option<String> = None;
+    let mut trace_file: Option<String> = None;
+    let mut sandbox: Option<String> = None;
+    let mut json = false;
+    let mut raw = false;
+    let mut no_auto_clock = false;
+    let mut max_ops: Option<u64> = None;
+    let mut extra_args: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--script" => {
+                i += 1;
+                script_file = args.get(i).cloned();
+            }
+            "--trace" => {
+                i += 1;
+                trace_file = args.get(i).cloned();
+            }
+            "--sandbox" => {
+                i += 1;
+                sandbox = args.get(i).cloned();
+            }
+            "--arg" => {
+                i += 1;
+                if let Some(v) = args.get(i) {
+                    extra_args.push(v.clone());
+                }
+            }
+            "--max-ops" => {
+                i += 1;
+                max_ops = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--json" => json = true,
+            "--raw" => raw = true,
+            "--no-auto-clock" => no_auto_clock = true,
+            s if s.starts_with("--") => {
+                eprintln!("unknown flag {}", s);
+                return 2;
+            }
+            s => app_path = Some(s.to_string()),
+        }
+        i += 1;
+    }
+    let app_path = match app_path {
+        Some(p) => p,
+        None => {
+            eprintln!(
+                "usage: stepcore run <app> [--script FILE] [--sandbox DIR] [--trace FILE] [--json]"
+            );
+            return 2;
+        }
+    };
+    let app = match load_app(&app_path) {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    let script = match &script_file {
+        Some(f) => match fs::read_to_string(f) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("error reading script {}: {}", f, e);
+                return 2;
+            }
+        },
+        None => String::new(),
+    };
+    let sandbox = sandbox
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")));
+    let mut cfg = HostConfig::default();
+    cfg.auto_clock = !no_auto_clock;
+    let out = match run_script(
+        &app,
+        &script,
+        &sandbox,
+        cfg,
+        max_ops,
+        &extra_args,
+        !json && !raw,
+    ) {
+        Ok(o) => o,
+        Err(e) => {
+            eprintln!("error: {}", e);
+            return 2;
+        }
+    };
+    if raw {
+        use std::io::Write;
+        let _ = std::io::stdout().write_all(&out.stdout);
+    } else if json {
+        print_out_json(&out);
+    } else {
+        println!("--- {} console (80x24) ---", app.manifest.name);
+        if !out.screen.is_empty() {
+            println!("{}", out.screen);
+        }
+        if !out.stderr.is_empty() {
+            println!("--- stderr ---");
+            println!("{}", String::from_utf8_lossy(&out.stderr));
+        }
+        println!(
+            "--- {} steps={} effects={} memory_peak={} pages exit={} ---",
+            app.manifest.name,
+            out.steps,
+            out.effects,
+            out.memory_peak_pages,
+            out.exit
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "none".to_string())
+        );
+    }
+    if let Some(tf) = &trace_file {
+        let bytes = out.trace.encode();
+        if let Err(e) = fs::write(tf, &bytes) {
+            eprintln!("cannot write trace {}: {}", tf, e);
+            return 2;
+        }
+    }
+    if let Some(f) = &out.fault {
+        eprintln!("fault: {}", f);
+        return 2;
+    }
+    if let Some(c) = out.exit {
+        return c.rem_euclid(125);
+    }
+    0
+}
+
+// ---- demo --------------------------------------------------------------------
+
+struct Checker {
+    checks: Vec<(String, bool, String)>,
+}
+
+impl Checker {
+    fn new() -> Checker {
+        Checker { checks: Vec::new() }
+    }
+    fn add(&mut self, name: &str, ok: bool, detail: impl Into<String>) {
+        let detail = detail.into();
+        println!("{} {}", if ok { "PASS" } else { "FAIL" }, name);
+        if !ok {
+            println!("      {}", detail);
+        }
+        self.checks.push((name.to_string(), ok, detail));
+    }
+    fn summary(&self) -> i32 {
+        let pass = self.checks.iter().filter(|c| c.1).count();
+        println!("{}/{} checks passed", pass, self.checks.len());
+        if pass == self.checks.len() {
+            0
+        } else {
+            1
+        }
+    }
+}
+
+fn dist_dir() -> PathBuf {
+    if let Ok(d) = std::env::var("STEPCORE_DIST") {
+        return PathBuf::from(d);
+    }
+    for cand in ["dist", "../dist"] {
+        let p = PathBuf::from(cand);
+        if p.is_dir() {
+            return p;
+        }
+    }
+    PathBuf::from("dist")
+}
+
+fn demo_sandbox(tag: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("stepcore-demo-{}-{}", tag, std::process::id()));
+    let _ = fs::remove_dir_all(&p);
+    let _ = fs::create_dir_all(&p);
+    p
+}
+
+fn cmd_demo(_args: &[String]) -> i32 {
+    let dist = dist_dir();
+    let mut c = Checker::new();
+    if !dist.is_dir() {
+        eprintln!(
+            "dist directory '{}' not found — run tools/build-apps.sh first",
+            dist.display()
+        );
+        return 2;
+    }
+    let mut apps: std::collections::BTreeMap<String, App> = std::collections::BTreeMap::new();
+    for name in ["hello-step", "kilo", "game2048"] {
+        let p = dist.join(format!("{}.wasm", name));
+        match load_app(p.to_str().unwrap_or(name)) {
+            Ok(a) => {
+                apps.insert(name.to_string(), a);
+            }
+            Err(e) => {
+                eprintln!("cannot load {}: {}", p.display(), e);
+                return 2;
+            }
+        }
+    }
+
+    // ---- 1. hello-step: ABI step core, determinism, replay, file effects ----
+    if let Some(app) = apps.get("hello-step") {
+        let sb = demo_sandbox("hello");
+        let script = "tick 16\ntick 16\nkey a\ntype hello\ntick 16\n";
+        let r1 = run_script(app, script, &sb, HostConfig::default(), None, &[], false);
+        let r2 = run_script(
+            app,
+            script,
+            &demo_sandbox("hello2"),
+            HostConfig::default(),
+            None,
+            &[],
+            false,
+        );
+        match (&r1, &r2) {
+            (Ok(a), Ok(b)) => {
+                c.add(
+                    "hello-step: no fault",
+                    a.fault.is_none(),
+                    format!("fault={:?}", a.fault),
+                );
+                c.add(
+                    "hello-step: logs carry tick/key/text lines",
+                    a.logs.iter().any(|(_, m)| m.contains("tick 3"))
+                        && a.logs.iter().any(|(_, m)| m.contains("hello")),
+                    format!("logs={:?}", a.logs),
+                );
+                let logf = sb.join("hello.log");
+                let log_content = fs::read_to_string(&logf).unwrap_or_default();
+                c.add(
+                    "hello-step: FS_WRITE effects landed in sandbox hello.log",
+                    log_content.contains("tick 1") && log_content.contains("tick 3"),
+                    format!("hello.log={:?}", log_content),
+                );
+                let t1 = a.trace.encode();
+                let t2 = b.trace.encode();
+                c.add(
+                    "hello-step: two runs produce byte-identical traces (determinism)",
+                    t1 == t2 && !t1.is_empty(),
+                    format!("len {} vs {}", t1.len(), t2.len()),
+                );
+                let mut opts = RuntimeOpts::new(sb.clone());
+                opts.args = vec![app.manifest.name.clone()];
+                match Runtime::replay(&app.manifest, &app.wasm, &a.trace, opts) {
+                    Ok(rep) => c.add(
+                        "hello-step: trace replay matches",
+                        rep.matched,
+                        format!("{:?}", rep.first_mismatch),
+                    ),
+                    Err(e) => c.add("hello-step: trace replay matches", false, e.to_string()),
+                }
+            }
+            _ => c.add(
+                "hello-step: runs",
+                false,
+                format!("{:?} / {:?}", r1.err(), r2.err()),
+            ),
+        }
+    }
+
+    // ---- 2. kilo: ported editor from source (POSIX personality) -------------
+    if let Some(app) = apps.get("kilo") {
+        let sb = demo_sandbox("kilo");
+        fs::write(sb.join("doc.txt"), "hello\n").unwrap();
+        // kilo: no modes — typing inserts at cursor; Ctrl-S save; Ctrl-Q quit.
+        let script = "arg doc.txt\ntype \"line1\\rline2\\r\"\ntype \"\\x13\"\ntype \"\\x11\"\n";
+        let mut opts = RuntimeOpts::new(sb.clone());
+        opts.args = vec![app.manifest.name.clone(), "doc.txt".into()];
+        match run_script(app, script, &sb, HostConfig::default(), None, &[], false) {
+            Ok(o) => {
+                c.add(
+                    "kilo: exits cleanly after Ctrl-S Ctrl-Q",
+                    o.fault.is_none() && o.exit == Some(0),
+                    format!("fault={:?} exit={:?}", o.fault, o.exit),
+                );
+                let content = fs::read_to_string(sb.join("doc.txt")).unwrap_or_default();
+                c.add(
+                    "kilo: edited file saved as expected",
+                    content == "line1\nline2\nhello\n",
+                    format!("doc.txt={:?}", content),
+                );
+                c.add(
+                    "kilo: screen shows the edited text",
+                    o.screen.contains("line1") && o.screen.contains("line2"),
+                    format!("screen={:?}", o.screen),
+                );
+                c.add(
+                    "kilo: console output non-empty",
+                    !o.stdout.is_empty(),
+                    format!("stdout {} bytes", o.stdout.len()),
+                );
+                match Runtime::replay(&app.manifest, &app.wasm, &o.trace, opts) {
+                    Ok(rep) => c.add(
+                        "kilo: trace replay matches (no sandbox needed)",
+                        rep.matched,
+                        format!("{:?}", rep.first_mismatch),
+                    ),
+                    Err(e) => c.add("kilo: trace replay matches", false, e.to_string()),
+                }
+            }
+            Err(e) => c.add("kilo: runs", false, e),
+        }
+    }
+
+    // ---- 3. game2048: ported game from source (POSIX personality) -----------
+    if let Some(app) = apps.get("game2048") {
+        let sb = demo_sandbox("2048");
+        let script = "type \"a\"\ntype \"d\"\ntype \"s\"\ntype \"w\"\ntype \"q\"\ntype \"y\"\n";
+        match run_script(app, script, &sb, HostConfig::default(), None, &[], false) {
+            Ok(o) => {
+                c.add(
+                    "2048: moves accepted, quits on q+y",
+                    o.fault.is_none() && o.exit == Some(0),
+                    format!("fault={:?} exit={:?}", o.fault, o.exit),
+                );
+                c.add(
+                    "2048: screen renders the board",
+                    o.screen.contains('2') || o.screen.contains('4'),
+                    format!("screen={:?}", o.screen),
+                );
+                c.add(
+                    "2048: printed the board (output non-empty)",
+                    o.stdout.len() > 200,
+                    format!("stdout {} bytes", o.stdout.len()),
+                );
+                let mut opts = RuntimeOpts::new(sb.clone());
+                opts.args = vec![app.manifest.name.clone()];
+                match Runtime::replay(&app.manifest, &app.wasm, &o.trace, opts) {
+                    Ok(rep) => c.add(
+                        "2048: trace replay matches",
+                        rep.matched,
+                        format!("{:?}", rep.first_mismatch),
+                    ),
+                    Err(e) => c.add("2048: trace replay matches", false, e.to_string()),
+                }
+            }
+            Err(e) => c.add("2048: runs", false, e),
+        }
+    }
+
+    // ---- 4. budget numbers ---------------------------------------------------
+    if let Some(app) = apps.get("hello-step") {
+        let sb = demo_sandbox("budget");
+        let script = "tick 16\ntick 16\ntick 16\n";
+        if let Ok(o) = run_script(app, script, &sb, HostConfig::default(), None, &[], false) {
+            let mut times = o.step_times_ns.clone();
+            times.sort_unstable();
+            println!(
+                "budget hello-step: steps={} effects={} step_p50={:.2}us step_p99={:.2}us host_allocs={} ({:.2}/step) mem_peak={} pages module={} bytes rss={} kB",
+                o.steps,
+                o.effects,
+                percentile(&times, 0.5) as f64 / 1000.0,
+                percentile(&times, 0.99) as f64 / 1000.0,
+                o.allocs,
+                if o.steps > 0 { o.allocs as f64 / o.steps as f64 } else { 0.0 },
+                o.memory_peak_pages,
+                app.wasm.len(),
+                rss_kb()
+            );
+        }
+    }
+
+    c.summary()
+}
+
+// ---- main -------------------------------------------------------------------
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let code = match args.first().map(|s| s.as_str()) {
+        Some("--version") | Some("-V") | Some("version") => {
+            println!("stepcore {}", env!("CARGO_PKG_VERSION"));
+            0
+        }
+        Some("run") => cmd_run(&args[1..]),
+        Some("replay") => cmd_replay(&args[1..]),
+        Some("budget") => cmd_budget(&args[1..]),
+        Some("demo") => cmd_demo(&args[1..]),
+        Some("help") | Some("--help") | Some("-h") | None => {
+            println!(
+                "stepcore {} — StepCore headless host",
+                env!("CARGO_PKG_VERSION")
+            );
+            println!("usage:");
+            println!("  stepcore run <app-dir|module.wasm> [--script FILE] [--sandbox DIR] [--trace FILE] [--json] [--raw]");
+            println!("  stepcore replay <app> --trace FILE [--sandbox DIR] [--json]");
+            println!("  stepcore budget <app> --script FILE [--sandbox DIR] [--runs N] [--json]");
+            println!("  stepcore demo");
+            println!("  stepcore version");
+            0
+        }
+        Some(other) => {
+            eprintln!("unknown command '{}' (try: stepcore help)", other);
+            2
+        }
+    };
+    std::process::exit(code);
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn percentile_edges() {
+        let v = [10u64, 20, 30, 40];
+        assert_eq!(super::percentile(&v, 0.0), 10);
+        assert_eq!(super::percentile(&v, 0.5), 30);
+        assert_eq!(super::percentile(&v, 1.0), 40);
+        assert_eq!(super::percentile(&[], 0.5), 0);
+    }
+}

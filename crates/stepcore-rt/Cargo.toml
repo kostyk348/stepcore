@@ -1,0 +1,9 @@
+[package]
+name = "stepcore-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "StepCore runtime: process machine, effect semantics, capability policy, budgets, replay"
+[dependencies]
+stepcore-abi = { path = "../stepcore-abi" }
+stepcore-wasm = { path = "../stepcore-wasm" }

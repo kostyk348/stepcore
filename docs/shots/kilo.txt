@@ -1,0 +1,24 @@
+line1
+line2
+hello
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+~
+doc.txt - 3 lines                                                            3/3
+18 bytes written on disk
