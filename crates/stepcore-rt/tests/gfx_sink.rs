@@ -82,7 +82,7 @@ fn logs(rt: &Runtime) -> String {
     rt.host
         .logs
         .iter()
-        .map(|(_, m)| m.as_str())
+        .map(|(_, m)| m)
         .collect::<Vec<_>>()
         .join("|")
 }
@@ -170,10 +170,7 @@ fn sink_records_textures_frames_and_destroy() {
     rt.boot();
     rt.pump();
     assert_eq!(rt.fault, None, "boot fault={:?}", rt.fault);
-    assert!(
-        rt.host.trace.records.len() >= 2,
-        "boot input+effects recorded"
-    );
+    assert!(rt.host.trace.len() >= 2, "boot input+effects recorded");
 
     rt.push_text("size");
     rt.pump();

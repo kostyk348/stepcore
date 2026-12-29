@@ -185,6 +185,15 @@ pub enum CallOutcome {
     Yielded,
 }
 
+/// Allocation-free call status: results are written into the caller's `out`
+/// buffer by `call_into` / `resume_into`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallStatus {
+    Returned,
+    Suspended,
+    Yielded,
+}
+
 /// A module instance: linear memory, globals, table, operand/call stacks.
 pub struct Instance {
     module: Module,
@@ -294,19 +303,22 @@ impl Instance {
             data_dropped,
             stack: Vec::new(),
             frames: Vec::new(),
+            labels: Vec::new(),
             pending: None,
             yielded: false,
+            ret_len: 0,
         };
         let mut inst = Instance { module, state };
 
         if let Some(start) = inst.module.start {
-            match inst.invoke(start, &[], host, None)? {
-                CallOutcome::Returned(_) => {}
-                CallOutcome::Suspended => {
+            let mut out = Vec::new();
+            match inst.invoke_into(start, &[], host, None, &mut out)? {
+                CallStatus::Returned => {}
+                CallStatus::Suspended => {
                     inst.state.reset_exec();
                     return Err(Trap::new("start function suspended"));
                 }
-                CallOutcome::Yielded => {
+                CallStatus::Yielded => {
                     inst.state.reset_exec();
                     return Err(Trap::new("start function yielded"));
                 }
@@ -342,6 +354,27 @@ impl Instance {
         host: &mut dyn Host,
         max_ops: Option<u64>,
     ) -> Result<CallOutcome, Trap> {
+        let mut out = Vec::new();
+        let st = self.call_into(export, args, host, max_ops, &mut out)?;
+        Ok(match st {
+            CallStatus::Returned => CallOutcome::Returned(out),
+            CallStatus::Suspended => CallOutcome::Suspended,
+            CallStatus::Yielded => CallOutcome::Yielded,
+        })
+    }
+
+    /// Like `call`, but writes the returned values into `out` (cleared first)
+    /// and returns a status without allocating. With a reused `out` buffer and
+    /// the interpreter's reusable operand/frame/label stacks, a call performs
+    /// no heap allocation once the stacks have warmed up.
+    pub fn call_into(
+        &mut self,
+        export: &str,
+        args: &[Val],
+        host: &mut dyn Host,
+        max_ops: Option<u64>,
+        out: &mut Vec<Val>,
+    ) -> Result<CallStatus, Trap> {
         if self.state.pending.is_some() || self.state.yielded || !self.state.frames.is_empty() {
             return Err(Trap::new(
                 "instance has a suspended or yielded call; resume it first",
@@ -352,7 +385,7 @@ impl Instance {
             Some(_) => return Err(Trap::new(format!("export `{}` is not a function", export))),
             None => return Err(Trap::new(format!("unknown export `{}`", export))),
         };
-        self.invoke(idx, args, host, max_ops)
+        self.invoke_into(idx, args, host, max_ops, out)
     }
 
     /// Resume a suspended call (supply the import's results) or a yielded call
@@ -363,8 +396,25 @@ impl Instance {
         host: &mut dyn Host,
         max_ops: Option<u64>,
     ) -> Result<CallOutcome, Trap> {
+        let mut out = Vec::new();
+        let st = self.resume_into(results, host, max_ops, &mut out)?;
+        Ok(match st {
+            CallStatus::Returned => CallOutcome::Returned(out),
+            CallStatus::Suspended => CallOutcome::Suspended,
+            CallStatus::Yielded => CallOutcome::Yielded,
+        })
+    }
+
+    /// Allocation-free `resume`: results go into `out`.
+    pub fn resume_into(
+        &mut self,
+        results: &[Val],
+        host: &mut dyn Host,
+        max_ops: Option<u64>,
+        out: &mut Vec<Val>,
+    ) -> Result<CallStatus, Trap> {
         if let Some(pending) = self.state.pending.take() {
-            let expected = pending.results;
+            let (_, expected) = exec::func_sig(&self.module, pending.func)?;
             if results.len() != expected.len()
                 || results
                     .iter()
@@ -379,97 +429,93 @@ impl Instance {
             if self.state.frames.is_empty() {
                 // The suspended call was itself an exported imported function.
                 self.state.yielded = false;
-                return Ok(CallOutcome::Returned(results.to_vec()));
+                out.clear();
+                out.extend_from_slice(results);
+                return Ok(CallStatus::Returned);
             }
-            self.state.stack.extend(results.iter().cloned());
+            self.state.stack.extend_from_slice(results);
             self.state.yielded = false;
-            return self.run_loop(host, max_ops);
+            return self.run_loop_into(host, max_ops, out);
         }
         if self.state.yielded {
             if !results.is_empty() {
                 return Err(Trap::new("resume of a yielded call takes no results"));
             }
             self.state.yielded = false;
-            return self.run_loop(host, max_ops);
+            return self.run_loop_into(host, max_ops, out);
         }
         Err(Trap::new("instance is not suspended or yielded"))
     }
 
-    fn invoke(
+    fn invoke_into(
         &mut self,
         func_idx: u32,
         args: &[Val],
         host: &mut dyn Host,
         max_ops: Option<u64>,
-    ) -> Result<CallOutcome, Trap> {
-        let param_types: Vec<ValType>;
-        let result_types: Vec<ValType>;
+        out: &mut Vec<Val>,
+    ) -> Result<CallStatus, Trap> {
         let is_import = (func_idx as usize) < self.module.imports.len();
-        if is_import {
-            let imp = &self.module.imports[func_idx as usize];
-            param_types = imp.params.clone();
-            result_types = imp.results.clone();
-        } else {
-            let def = func_idx as usize - self.module.imports.len();
-            let ti = *self
-                .module
-                .func_type_indices
-                .get(def)
-                .ok_or_else(|| Trap::new("unknown function index"))?;
-            let ft = self
-                .module
-                .types
-                .get(ti as usize)
-                .ok_or_else(|| Trap::new("unknown type index"))?;
-            param_types = ft.params.clone();
-            result_types = ft.results.clone();
+        {
+            let (param_types, _) = exec::func_sig(&self.module, func_idx)?;
+            check_val_types(args, param_types, "call arguments")?;
         }
-        check_val_types(args, &param_types, "call arguments")?;
 
         self.state.reset_exec();
 
         if is_import {
             let imp = &self.module.imports[func_idx as usize];
-            match host.call(&imp.module, &imp.name, args, &mut self.state.memory)? {
+            let action = host.call(&imp.module, &imp.name, args, &mut self.state.memory)?;
+            let (_, result_types) = exec::func_sig(&self.module, func_idx)?;
+            return match action {
                 HostAction::Return(vals) => {
-                    check_val_types(&vals, &result_types, "import return values")?;
-                    return Ok(CallOutcome::Returned(vals));
+                    check_val_types(&vals, result_types, "import return values")?;
+                    out.clear();
+                    out.extend(vals);
+                    Ok(CallStatus::Returned)
                 }
                 HostAction::Suspend => {
-                    self.state.pending = Some(Pending {
-                        results: result_types,
-                    });
-                    return Ok(CallOutcome::Suspended);
+                    self.state.pending = Some(Pending { func: func_idx });
+                    Ok(CallStatus::Suspended)
                 }
-            }
+            };
         }
 
         let def = func_idx as usize - self.module.imports.len();
         let body = &self.module.bodies[def];
-        let mut locals: Vec<Val> = args.to_vec();
-        locals.reserve(body.locals.len());
+        // Arguments become locals[0..n] in place; declared locals are pushed zeroed.
+        let nlocals = args.len() + body.locals.len();
+        self.state.stack.extend_from_slice(args);
         for t in &body.locals {
-            locals.push(zero_val(*t));
+            self.state.stack.push(zero_val(*t));
         }
         self.state.frames.push(Frame {
             func: func_idx,
-            locals,
             pc: 0,
-            base: 0,
-            labels: Vec::new(),
-            result_types,
+            locals_base: 0,
+            nlocals,
+            base: nlocals,
+            label_base: 0,
         });
-        self.run_loop(host, max_ops)
+        self.run_loop_into(host, max_ops, out)
     }
 
-    fn run_loop(&mut self, host: &mut dyn Host, max_ops: Option<u64>) -> Result<CallOutcome, Trap> {
+    fn run_loop_into(
+        &mut self,
+        host: &mut dyn Host,
+        max_ops: Option<u64>,
+        out: &mut Vec<Val>,
+    ) -> Result<CallStatus, Trap> {
         match exec::run(&self.module, &mut self.state, host, max_ops) {
-            Ok(RunOutcome::Returned(vals)) => {
+            Ok(RunOutcome::Returned) => {
+                let n = self.state.ret_len.min(self.state.stack.len());
+                out.clear();
+                out.extend_from_slice(&self.state.stack[..n]);
                 self.state.reset_exec();
-                Ok(CallOutcome::Returned(vals))
+                Ok(CallStatus::Returned)
             }
-            Ok(RunOutcome::Suspended) => Ok(CallOutcome::Suspended),
-            Ok(RunOutcome::Yielded) => Ok(CallOutcome::Yielded),
+            Ok(RunOutcome::Suspended) => Ok(CallStatus::Suspended),
+            Ok(RunOutcome::Yielded) => Ok(CallStatus::Yielded),
             Err(e) => {
                 self.state.reset_exec();
                 Err(e)

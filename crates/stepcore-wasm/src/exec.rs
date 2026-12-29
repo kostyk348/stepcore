@@ -1,12 +1,12 @@
 //! Non-recursive interpreter loop with resumable state (operand stack, call
 //! frames, branch labels) stored as plain data.
 
-use crate::decode::{FuncType, Instr, NULL_FUNC};
+use crate::decode::{Instr, NULL_FUNC};
 use crate::{Host, HostAction, Module, Trap, Val, ValType};
 
 pub(crate) const MAX_FRAMES: usize = 4096;
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 pub(crate) struct Label {
     pub target: usize,
     pub height: usize,
@@ -14,17 +14,26 @@ pub(crate) struct Label {
     pub is_loop: bool,
 }
 
+/// A call frame. Allocation-free: locals live on the operand stack at
+/// `[locals_base, locals_base + nlocals)`, branch labels live in the shared
+/// `ExecState::labels` vector and result types are looked up in the module
+/// by `func` (no per-frame Vec).
 pub(crate) struct Frame {
     pub func: u32,
-    pub locals: Vec<Val>,
     pub pc: usize,
+    /// Stack index of local 0 (the arguments were already there).
+    pub locals_base: usize,
+    /// params + declared locals.
+    pub nlocals: usize,
+    /// Operand stack base of this frame (`locals_base + nlocals`).
     pub base: usize,
-    pub labels: Vec<Label>,
-    pub result_types: Vec<ValType>,
+    /// First label index owned by this frame in `ExecState::labels`.
+    pub label_base: usize,
 }
 
 pub(crate) struct Pending {
-    pub results: Vec<ValType>,
+    /// Function index of the suspended import (for its result types).
+    pub func: u32,
 }
 
 pub(crate) struct ExecState {
@@ -35,16 +44,21 @@ pub(crate) struct ExecState {
     pub data_dropped: Vec<bool>,
     pub stack: Vec<Val>,
     pub frames: Vec<Frame>,
+    pub labels: Vec<Label>,
     pub pending: Option<Pending>,
     pub yielded: bool,
+    /// Results left on the stack top by the last top-level return.
+    pub ret_len: usize,
 }
 
 impl ExecState {
     pub fn reset_exec(&mut self) {
         self.stack.clear();
         self.frames.clear();
+        self.labels.clear();
         self.pending = None;
         self.yielded = false;
+        self.ret_len = 0;
     }
 
     pub fn base(&self) -> usize {
@@ -53,9 +67,30 @@ impl ExecState {
 }
 
 pub(crate) enum RunOutcome {
-    Returned(Vec<Val>),
+    /// The outermost frame returned; results are on `stack[..ret_len]`.
+    Returned,
     Suspended,
     Yielded,
+}
+
+/// Borrowed function signature: `(params, results)` from the module.
+pub(crate) fn func_sig(module: &Module, func_idx: u32) -> Result<(&[ValType], &[ValType]), Trap> {
+    let nimp = module.imports.len();
+    if (func_idx as usize) < nimp {
+        let imp = &module.imports[func_idx as usize];
+        Ok((&imp.params, &imp.results))
+    } else {
+        let def = func_idx as usize - nimp;
+        let ti = *module
+            .func_type_indices
+            .get(def)
+            .ok_or_else(|| Trap::new("unknown function index"))?;
+        let ft = module
+            .types
+            .get(ti as usize)
+            .ok_or_else(|| Trap::new("unknown type index"))?;
+        Ok((&ft.params, &ft.results))
+    }
 }
 
 fn zero_val(t: ValType) -> Val {
@@ -190,20 +225,24 @@ fn read_u64_le(mem: &[u8], i: usize) -> u64 {
     ])
 }
 
-fn do_return(st: &mut ExecState) -> Result<Option<Vec<Val>>, Trap> {
-    let (base, arity, result_types) = {
+/// Return from the current frame: move the top `arity` values down to
+/// `locals_base` (dropping locals and the caller's argument slots in place)
+/// and pop the frame. Allocation-free: results are moved with `copy_within`.
+fn do_return(module: &Module, st: &mut ExecState) -> Result<(), Trap> {
+    let (locals_base, base, func, label_base) = {
         let f = st
             .frames
             .last()
             .ok_or_else(|| Trap::new("return outside function"))?;
-        (f.base, f.result_types.len(), f.result_types.clone())
+        (f.locals_base, f.base, f.func, f.label_base)
     };
+    let (_, results) = func_sig(module, func)?;
+    let arity = results.len();
     if st.stack.len() < base + arity {
         return Err(Trap::new("operand stack underflow on return"));
     }
     let start = st.stack.len() - arity;
-    let vals: Vec<Val> = st.stack[start..].to_vec();
-    for (i, (v, t)) in vals.iter().zip(result_types.iter()).enumerate() {
+    for (i, (v, t)) in st.stack[start..].iter().zip(results.iter()).enumerate() {
         if v.ty() != *t {
             return Err(Trap::new(format!(
                 "return type mismatch at {}: expected {}, got {}",
@@ -213,74 +252,53 @@ fn do_return(st: &mut ExecState) -> Result<Option<Vec<Val>>, Trap> {
             )));
         }
     }
-    st.stack.truncate(base);
+    if arity > 0 && start != locals_base {
+        st.stack.copy_within(start..start + arity, locals_base);
+    }
+    st.stack.truncate(locals_base + arity);
+    st.labels.truncate(label_base);
     st.frames.pop();
     if st.frames.is_empty() {
-        Ok(Some(vals))
-    } else {
-        st.stack.extend(vals);
-        Ok(None)
+        st.ret_len = arity;
     }
+    Ok(())
 }
 
-/// Perform a branch to `depth` in the current frame. Returns `Some(vals)` when
-/// the branch targets the implicit function label and the outermost frame
-/// returns (i.e. the whole call finished).
-fn do_branch(st: &mut ExecState, depth: u32, _module: &Module) -> Result<Option<Vec<Val>>, Trap> {
-    let (n, labels) = {
-        let f = st
-            .frames
-            .last()
-            .ok_or_else(|| Trap::new("branch outside function"))?;
-        (f.labels.len(), f.labels.clone())
-    };
+/// Perform a branch to `depth` in the current frame. A branch to the implicit
+/// function label is a return.
+fn do_branch(module: &Module, st: &mut ExecState, depth: u32) -> Result<(), Trap> {
+    let label_base = st
+        .frames
+        .last()
+        .ok_or_else(|| Trap::new("branch outside function"))?
+        .label_base;
+    let n = st.labels.len() - label_base;
     if depth as usize == n {
-        return do_return(st);
+        return do_return(module, st);
     }
     if depth as usize > n {
         return Err(Trap::new("invalid branch depth"));
     }
-    let idx = n - 1 - depth as usize;
-    let label = &labels[idx];
+    let idx = st.labels.len() - 1 - depth as usize;
+    let label = st.labels[idx];
     if st.stack.len() < label.height + label.arity {
         return Err(Trap::new("operand stack underflow on branch"));
     }
     let start = st.stack.len() - label.arity;
-    let vals: Vec<Val> = st.stack[start..].to_vec();
-    st.stack.truncate(label.height);
-    st.stack.extend(vals);
-    let target = label.target;
-    let is_loop = label.is_loop;
-    let f = st.frames.last_mut().unwrap();
-    f.labels.truncate(if is_loop { idx + 1 } else { idx });
-    f.pc = target;
-    Ok(None)
+    if label.arity > 0 && start != label.height {
+        st.stack
+            .copy_within(start..start + label.arity, label.height);
+    }
+    st.stack.truncate(label.height + label.arity);
+    st.labels
+        .truncate(if label.is_loop { idx + 1 } else { idx });
+    st.frames.last_mut().unwrap().pc = label.target;
+    Ok(())
 }
 
 enum CallEffect {
     Continue,
     Suspended,
-}
-
-fn func_type_of(module: &Module, func_idx: u32) -> Result<FuncType, Trap> {
-    if (func_idx as usize) < module.imports.len() {
-        let imp = &module.imports[func_idx as usize];
-        Ok(FuncType {
-            params: imp.params.clone(),
-            results: imp.results.clone(),
-        })
-    } else {
-        let def = func_idx as usize - module.imports.len();
-        let ti = *module
-            .func_type_indices
-            .get(def)
-            .ok_or_else(|| Trap::new("unknown function index"))?;
-        module
-            .types
-            .get(ti as usize)
-            .cloned()
-            .ok_or_else(|| Trap::new("unknown type index"))
-    }
 }
 
 fn do_call(
@@ -289,29 +307,30 @@ fn do_call(
     host: &mut dyn Host,
     func_idx: u32,
 ) -> Result<CallEffect, Trap> {
-    let ft = func_type_of(module, func_idx)?;
-    let n = ft.params.len();
+    let (params, results) = func_sig(module, func_idx)?;
+    let n = params.len();
     let base = st.base();
     if st.stack.len() < base + n {
         return Err(Trap::new("operand stack underflow in call"));
     }
     let start = st.stack.len() - n;
-    let args: Vec<Val> = st.stack[start..].to_vec();
-    st.stack.truncate(start);
-    check_vals(&args, &ft.params, "call argument")?;
+    check_vals(&st.stack[start..], params, "call argument")?;
 
     if (func_idx as usize) < module.imports.len() {
         let imp = &module.imports[func_idx as usize];
-        match host.call(&imp.module, &imp.name, &args, &mut st.memory)? {
+        let action = {
+            let ExecState { stack, memory, .. } = st;
+            host.call(&imp.module, &imp.name, &stack[start..], memory)?
+        };
+        st.stack.truncate(start);
+        match action {
             HostAction::Return(vals) => {
-                check_vals(&vals, &imp.results, "import return")?;
+                check_vals(&vals, results, "import return")?;
                 st.stack.extend(vals);
                 Ok(CallEffect::Continue)
             }
             HostAction::Suspend => {
-                st.pending = Some(Pending {
-                    results: imp.results.clone(),
-                });
+                st.pending = Some(Pending { func: func_idx });
                 Ok(CallEffect::Suspended)
             }
         }
@@ -321,19 +340,22 @@ fn do_call(
         if st.frames.len() >= MAX_FRAMES {
             return Err(Trap::new("call stack exhausted"));
         }
-        let mut locals = args;
-        locals.reserve(body.locals.len());
+        // Arguments stay on the operand stack as locals[0..n]; declared locals
+        // are zero-initialised in place above them.
         for t in &body.locals {
-            locals.push(zero_val(*t));
+            st.stack.push(zero_val(*t));
         }
-        let new_base = st.stack.len();
+        let locals_base = start;
+        let nlocals = n + body.locals.len();
+        let new_base = locals_base + nlocals;
+        let label_base = st.labels.len();
         st.frames.push(Frame {
             func: func_idx,
-            locals,
             pc: 0,
+            locals_base,
+            nlocals,
             base: new_base,
-            labels: Vec::new(),
-            result_types: ft.results,
+            label_base,
         });
         Ok(CallEffect::Continue)
     }
@@ -1023,7 +1045,7 @@ pub(crate) fn run(
             }
         }
         if st.frames.is_empty() {
-            return Ok(RunOutcome::Returned(std::mem::take(&mut st.stack)));
+            return Ok(RunOutcome::Returned);
         }
         let (func_idx, pc) = {
             let f = st.frames.last().unwrap();
@@ -1046,7 +1068,7 @@ pub(crate) fn run(
             Instr::Nop => {}
             Instr::Block { arity, end } => {
                 let height = st.stack.len();
-                st.frames.last_mut().unwrap().labels.push(Label {
+                st.labels.push(Label {
                     target: *end as usize,
                     height,
                     arity: *arity as usize,
@@ -1055,7 +1077,7 @@ pub(crate) fn run(
             }
             Instr::Loop { start } => {
                 let height = st.stack.len();
-                st.frames.last_mut().unwrap().labels.push(Label {
+                st.labels.push(Label {
                     target: *start as usize,
                     height,
                     arity: 0,
@@ -1069,8 +1091,7 @@ pub(crate) fn run(
             } => {
                 let cond = pop_i32(st)?;
                 let height = st.stack.len();
-                let f = st.frames.last_mut().unwrap();
-                f.labels.push(Label {
+                st.labels.push(Label {
                     target: *end as usize,
                     height,
                     arity: *arity as usize,
@@ -1078,37 +1099,32 @@ pub(crate) fn run(
                 });
                 if cond == 0 {
                     if *else_pc != u32::MAX {
-                        f.pc = *else_pc as usize;
+                        st.frames.last_mut().unwrap().pc = *else_pc as usize;
                     } else {
-                        f.labels.pop();
-                        f.pc = *end as usize;
+                        st.labels.pop();
+                        st.frames.last_mut().unwrap().pc = *end as usize;
                     }
                 }
             }
             Instr::Else { end } => {
-                let f = st.frames.last_mut().unwrap();
-                f.labels.pop();
-                f.pc = *end as usize;
+                st.labels.pop();
+                st.frames.last_mut().unwrap().pc = *end as usize;
             }
             Instr::End => {
-                let f = st.frames.last_mut().unwrap();
-                if f.labels.pop().is_none() {
-                    if let Some(vals) = do_return(st)? {
-                        return Ok(RunOutcome::Returned(vals));
-                    }
+                let label_base = st.frames.last().unwrap().label_base;
+                if st.labels.len() > label_base {
+                    st.labels.pop();
+                } else {
+                    do_return(module, st)?;
                 }
             }
             Instr::Br(d) => {
-                if let Some(vals) = do_branch(st, *d, module)? {
-                    return Ok(RunOutcome::Returned(vals));
-                }
+                do_branch(module, st, *d)?;
             }
             Instr::BrIf(d) => {
                 let cond = pop_i32(st)?;
                 if cond != 0 {
-                    if let Some(vals) = do_branch(st, *d, module)? {
-                        return Ok(RunOutcome::Returned(vals));
-                    }
+                    do_branch(module, st, *d)?;
                 }
             }
             Instr::BrTable(targets, default) => {
@@ -1118,14 +1134,10 @@ pub(crate) fn run(
                 } else {
                     *default
                 };
-                if let Some(vals) = do_branch(st, d, module)? {
-                    return Ok(RunOutcome::Returned(vals));
-                }
+                do_branch(module, st, d)?;
             }
             Instr::Return => {
-                if let Some(vals) = do_return(st)? {
-                    return Ok(RunOutcome::Returned(vals));
-                }
+                do_return(module, st)?;
             }
             Instr::Call(idx) => {
                 if let CallEffect::Suspended = do_call(module, st, host, *idx)? {
@@ -1145,8 +1157,10 @@ pub(crate) fn run(
                 if f == NULL_FUNC {
                     return Err(Trap::new("uninitialized element in call_indirect"));
                 }
-                let actual = func_type_of(module, f)?;
-                if actual.params != expected.params || actual.results != expected.results {
+                let (actual_params, actual_results) = func_sig(module, f)?;
+                if actual_params != expected.params.as_slice()
+                    || actual_results != expected.results.as_slice()
+                {
                     return Err(Trap::new("indirect call type mismatch"));
                 }
                 if let CallEffect::Suspended = do_call(module, st, host, f)? {
@@ -1166,40 +1180,40 @@ pub(crate) fn run(
                 push(st, if cond != 0 { a } else { b });
             }
             Instr::LocalGet(l) => {
-                let v = st
-                    .frames
-                    .last()
-                    .unwrap()
-                    .locals
-                    .get(*l as usize)
-                    .cloned()
-                    .ok_or_else(|| Trap::new("local index out of range"))?;
+                let f = st.frames.last().unwrap();
+                let l = *l as usize;
+                if l >= f.nlocals {
+                    return Err(Trap::new("local index out of range"));
+                }
+                let v = st.stack[f.locals_base + l];
                 push(st, v);
             }
             Instr::LocalSet(l) => {
                 let v = pop_val(st)?;
-                let slot = st
-                    .frames
-                    .last_mut()
-                    .unwrap()
-                    .locals
-                    .get_mut(*l as usize)
-                    .ok_or_else(|| Trap::new("local index out of range"))?;
-                *slot = v;
+                let (lb, nl) = {
+                    let f = st.frames.last().unwrap();
+                    (f.locals_base, f.nlocals)
+                };
+                let l = *l as usize;
+                if l >= nl {
+                    return Err(Trap::new("local index out of range"));
+                }
+                st.stack[lb + l] = v;
             }
             Instr::LocalTee(l) => {
                 if st.stack.len() <= st.base() {
                     return Err(Trap::new("operand stack underflow"));
                 }
-                let v = st.stack.last().unwrap().clone();
-                let slot = st
-                    .frames
-                    .last_mut()
-                    .unwrap()
-                    .locals
-                    .get_mut(*l as usize)
-                    .ok_or_else(|| Trap::new("local index out of range"))?;
-                *slot = v;
+                let v = *st.stack.last().unwrap();
+                let (lb, nl) = {
+                    let f = st.frames.last().unwrap();
+                    (f.locals_base, f.nlocals)
+                };
+                let l = *l as usize;
+                if l >= nl {
+                    return Err(Trap::new("local index out of range"));
+                }
+                st.stack[lb + l] = v;
             }
             Instr::GlobalGet(g) => {
                 let v = st

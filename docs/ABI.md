@@ -183,10 +183,40 @@ Syscall kinds (`kind` argument):
 | 7 | `SC_EXIT` | `code:i32` | `EFF_EXIT` (no return) |
 | 8 | `SC_SLEEP` | `us:u32` | none (runtime suspends process until virtual clock advances `us`; deterministic) |
 | 9 | `SC_TRUNCATE` | `path_ptr:u32, path_len:u32, size:i64` → sets file length to `size` (used by `fopen(..., "w")`) | `EFF_FS_TRUNCATE` (kind 17) |
+| 10 | `SC_GFX_FRAME` | `ptr:u32, len:u32` → one gfx2d frame payload (§10.1) | `EFF_GFX_FRAME` (kind 15, sync, `req_id=0`) |
+| 11 | `SC_GFX_CREATE_TEXTURE` | `handle:u32, w:u32, h:u32, ptr:u32, len:u32` → RGBA8 pixels (`len = w*h*4`) | `EFF_GFX_CREATE_TEXTURE` (kind 18, async; suspends; `IN_IO_OK` empty or `IN_IO_ERR`) |
+| 12 | `SC_GFX_DESTROY_TEXTURE` | `handle:u32` | `EFF_GFX_DESTROY_TEXTURE` (kind 19, sync) |
+| 13 | `SC_GFX_SIZE` | `w_ptr:u32, h_ptr:u32` → writes `w:u32, h:u32` | `EFF_GFX_SIZE` (kind 20, async; suspends; `IN_IO_OK` = `w:u32, h:u32`) |
+| 14 | `SC_POLL_IN` | none → returns `1` if console input is ready (a byte is available or EOF was reached), `0` otherwise; never blocks | none (runtime-served; the `SC_READ(fd=0)` that follows emits `EFF_STREAM_IN`) |
 
 The shim keeps the fd table (path, offset, mode) in module memory. `fd 0/1/2` are the
 console. `SC_SLEEP` is a blocking call: the runtime parks the process with a wake-up
 time on the virtual clock; a host tick (`IN_TICK`) advances that clock and wakes it.
+
+### 7.1 POSIX apps and gfx2d (kinds 10..14, SDL 1.2 shim)
+
+A POSIX module whose manifest lists `gfx2d` in `profiles` may emit the **same** gfx2d effects
+as a step core (§3 kinds 15, 18, 19, 20; §10): the runtime applies them to the attached
+`GfxSink` instead of answering them as step-core outbox entries. Without a sink the process
+is refused at startup with `E-PROFILE` (headless: pass `--gfx`).
+
+- Synchronous kinds (`SC_GFX_FRAME`, `SC_GFX_DESTROY_TEXTURE`) return immediately; the runtime
+  drains the queued effect to the sink right after the syscall returns (before the process can
+  observe anything else).
+- Asynchronous kinds (`SC_GFX_CREATE_TEXTURE`, `SC_GFX_SIZE`) **suspend** the call with a
+  fresh `req_id`; the runtime answers the effect (upload into the sink / viewport size) and
+  resumes the call with the reply value applied to guest memory.
+- `SC_POLL_IN` is optional: a POSIX app without it simply blocks in `SC_READ(fd=0)` until
+  input exists. It exists so an event-driven loop (SDL's `SDL_PollEvent`) can ask without
+  blocking; readiness is `stdin has bytes || stdin is at EOF`, the same predicate the live
+  runtime uses for `EFF_STREAM_IN`.
+- The SDL 1.2 shim (`sdk/sdl-shim/SDL/SDL.h`, `sdk/sdl-shim/sdl.c`) is a pure client of these
+  kinds: `SDL_SetVideoMode(w,h,16,flags)` → `SC_GFX_SIZE` + 16-bpp RGB565 surface in guest
+  memory; `SDL_Flip` → dedupe vs previous frame, RGB565→RGBA8 conversion, `SC_GFX_CREATE_TEXTURE`
+  (handle 1), then one `EFF_GFX_FRAME` = `CLEAR(0,0,0) + SPRITE(tex 1 → whole viewport) + PRESENT`;
+  `SDL_Delay` → `SC_SLEEP`; `SDL_GetTicks` → `SC_NOW_US`; `SDL_PollEvent` → `SC_POLL_IN` +
+  `SC_READ(0)`. Audio, joystick, CD, threads, GL, 8-bpp palettes and mouse events are not
+  supported by the shim and fail at compile/link time (no silent stubs).
 
 Limits: memory `max` pages enforced; stack pointer starts at `__heap_base` with module
 stack size from the linker (`-z stack-size`); hitting the guard page traps = `E-STACK`.
@@ -205,6 +235,15 @@ records: [tag:u8][len:u32][bytes]
 A replay feeds the recorded inputs to the same module and must reproduce a byte-identical
 effects stream per step; the comparison digest is FNV-1a 64 over the concatenated
 `effects_stream` bytes (`stepcore_abi::digest64`).
+
+For a POSIX process the recorded inputs are the effect replies; the replay never executes an
+effect again: every reply (file I/O, `STREAM_IN`, `GFX_CREATE_TEXTURE`, `GFX_SIZE`) is taken
+from the trace and checked against the freshly generated effect's `req_id`. Sleep deadlines
+are advanced on the virtual clock by the replay driver, and `SC_POLL_IN` answers `1` exactly
+when the next recorded effect is `EFF_STREAM_IN`, so a blocking read happens where it
+happened live. A trace of a POSIX + gfx2d app (spout) therefore replays byte-identically and
+re-renders the same frames; if a sink is attached, the recorded texture uploads and frames
+are replayed into it and reproduce a byte-identical PNG snapshot.
 
 ## 9. Virtual clock
 
@@ -239,7 +278,8 @@ Colors are `u32` little-endian = `R | G<<8 | B<<16 | A<<24` (alpha 255 = opaque)
 | 5 | `GFX_PRESENT` | empty — the frame is complete and is shown; must be the last op that matters |
 
 Commands execute in order on the current framebuffer. A frame without `GFX_PRESENT`
-changes the back buffer but is never shown. `EFF_GFX_FRAME` is synchronous.
+changes the back buffer but is never shown. `EFF_GFX_FRAME` is synchronous. POSIX apps reach
+the same effects through the syscall gate (§7.1 kinds 10..14); the payload format is identical.
 
 ### 10.2 Textures
 

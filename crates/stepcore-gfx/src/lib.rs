@@ -16,8 +16,8 @@ mod png;
 use std::collections::BTreeMap;
 
 use stepcore_abi::gfx::{
-    decode_gfx_frame, parse_clear, parse_rect, parse_sprite, parse_text, GfxCmd, FLAG_TINT,
-    OP_CLEAR, OP_PRESENT, OP_RECT, OP_SPRITE, OP_TEXT,
+    parse_clear, parse_rect, parse_sprite, parse_text_ref, FrameView, GfxCmd, FLAG_TINT, OP_CLEAR,
+    OP_PRESENT, OP_RECT, OP_SPRITE, OP_TEXT,
 };
 
 /// Pixels per font cell horizontally / vertically.
@@ -49,7 +49,9 @@ struct Texture {
 pub struct Renderer {
     fb: Framebuffer,
     textures: BTreeMap<u32, Texture>,
-    last_presented: Option<Framebuffer>,
+    /// Presented snapshot, kept as a reusable buffer (no per-present clone).
+    last_presented: Framebuffer,
+    has_presented: bool,
     frames_presented: u64,
 }
 
@@ -129,14 +131,20 @@ fn color_bytes(color: u32) -> [u8; 4] {
 
 impl Renderer {
     pub fn new(width: u32, height: u32) -> Renderer {
+        let len = framebuffer_len(width, height);
         Renderer {
             fb: Framebuffer {
                 width,
                 height,
-                rgba: vec![0u8; framebuffer_len(width, height)],
+                rgba: vec![0u8; len],
             },
             textures: BTreeMap::new(),
-            last_presented: None,
+            last_presented: Framebuffer {
+                width,
+                height,
+                rgba: vec![0u8; len],
+            },
+            has_presented: false,
             frames_presented: 0,
         }
     }
@@ -156,7 +164,11 @@ impl Renderer {
 
     /// Copy of the framebuffer as of the last `GFX_PRESENT` (None before any present).
     pub fn last_presented(&self) -> Option<&Framebuffer> {
-        self.last_presented.as_ref()
+        if self.has_presented {
+            Some(&self.last_presented)
+        } else {
+            None
+        }
     }
 
     pub fn frames_presented(&self) -> u64 {
@@ -165,6 +177,9 @@ impl Renderer {
 
     /// Create or replace a texture (RGBA8, w*h*4 == rgba.len(), w,h in 1..=1024, handle != 0).
     /// On invalid arguments returns Err and leaves existing textures unchanged.
+    /// Replacing an existing handle with the same dimensions reuses its pixel
+    /// buffer, so periodic texture updates (mandel recompute, tile animation)
+    /// do not allocate per upload.
     pub fn create_texture(
         &mut self,
         handle: u32,
@@ -189,6 +204,12 @@ impl Renderer {
                 expect
             ));
         }
+        if let Some(t) = self.textures.get_mut(&handle) {
+            if t.w == w as u32 && t.h == h as u32 && t.rgba.len() == expect {
+                t.rgba.copy_from_slice(rgba);
+                return Ok(());
+            }
+        }
         self.textures.insert(
             handle,
             Texture {
@@ -210,51 +231,75 @@ impl Renderer {
 
     /// Decode an `EFF_GFX_FRAME` payload (cmd_count + cmds) and execute it.
     pub fn draw_frame(&mut self, frame_payload: &[u8]) -> Result<FrameOutcome, String> {
-        let cmds = decode_gfx_frame(frame_payload).map_err(|e| e.to_string())?;
-        self.draw_cmds(&cmds)
+        self.draw_packet(frame_payload)
+    }
+
+    /// Execute an encoded `EFF_GFX_FRAME` payload without materialising a
+    /// `Vec<GfxCmd>`: commands are validated and drawn straight from the
+    /// borrowed bytes (no heap allocation per frame).
+    pub fn draw_packet(&mut self, frame_payload: &[u8]) -> Result<FrameOutcome, String> {
+        let mut view = FrameView::new(frame_payload).map_err(|e| e.to_string())?;
+        let mut presented = false;
+        while let Some(c) = view.next().map_err(|e| e.to_string())? {
+            if self.exec_cmd(c.op, c.payload)? {
+                presented = true;
+            }
+        }
+        view.finish().map_err(|e| e.to_string())?;
+        Ok(FrameOutcome { presented })
     }
 
     /// Execute already-decoded commands (same semantics as draw_frame).
     pub fn draw_cmds(&mut self, cmds: &[GfxCmd]) -> Result<FrameOutcome, String> {
         let mut presented = false;
         for cmd in cmds {
-            match cmd.op {
-                OP_CLEAR => {
-                    let c = parse_clear(&cmd.payload).map_err(|e| e.to_string())?;
-                    for px in self.fb.rgba.chunks_exact_mut(4) {
-                        px.copy_from_slice(&c);
-                    }
-                }
-                OP_RECT => {
-                    let (r, color) = parse_rect(&cmd.payload).map_err(|e| e.to_string())?;
-                    fill_rect(
-                        &mut self.fb,
-                        r.x as i64,
-                        r.y as i64,
-                        r.w as i64,
-                        r.h as i64,
-                        color_bytes(color),
-                    );
-                }
-                OP_SPRITE => {
-                    let a = parse_sprite(&cmd.payload).map_err(|e| e.to_string())?;
-                    self.draw_sprite(a)?;
-                }
-                OP_TEXT => {
-                    let a = parse_text(&cmd.payload).map_err(|e| e.to_string())?;
-                    self.draw_text(a);
-                }
-                OP_PRESENT => {
-                    self.last_presented = Some(self.fb.clone());
-                    self.frames_presented += 1;
-                    presented = true;
-                }
-                other => {
-                    return Err(format!("gfx: unknown op {}", other));
-                }
+            if self.exec_cmd(cmd.op, &cmd.payload)? {
+                presented = true;
             }
         }
         Ok(FrameOutcome { presented })
+    }
+
+    /// Execute one validated command; returns true when it presented a frame.
+    fn exec_cmd(&mut self, op: u16, payload: &[u8]) -> Result<bool, String> {
+        match op {
+            OP_CLEAR => {
+                let c = parse_clear(payload).map_err(|e| e.to_string())?;
+                for px in self.fb.rgba.chunks_exact_mut(4) {
+                    px.copy_from_slice(&c);
+                }
+            }
+            OP_RECT => {
+                let (r, color) = parse_rect(payload).map_err(|e| e.to_string())?;
+                fill_rect(
+                    &mut self.fb,
+                    r.x as i64,
+                    r.y as i64,
+                    r.w as i64,
+                    r.h as i64,
+                    color_bytes(color),
+                );
+            }
+            OP_SPRITE => {
+                let a = parse_sprite(payload).map_err(|e| e.to_string())?;
+                self.draw_sprite(a)?;
+            }
+            OP_TEXT => {
+                let (x, y, color, scale, text) =
+                    parse_text_ref(payload).map_err(|e| e.to_string())?;
+                self.draw_text(x, y, color, scale, text);
+            }
+            OP_PRESENT => {
+                self.last_presented.rgba.copy_from_slice(&self.fb.rgba);
+                self.has_presented = true;
+                self.frames_presented += 1;
+                return Ok(true);
+            }
+            other => {
+                return Err(format!("gfx: unknown op {}", other));
+            }
+        }
+        Ok(false)
     }
 
     fn draw_sprite(&mut self, a: stepcore_abi::gfx::SpriteArgs) -> Result<(), String> {
@@ -326,15 +371,15 @@ impl Renderer {
         Ok(())
     }
 
-    fn draw_text(&mut self, a: stepcore_abi::gfx::TextArgs) {
-        let scale = a.scale.clamp(1, 16) as i64;
-        let color = color_bytes(a.color);
+    fn draw_text(&mut self, x: i32, y: i32, color_u32: u32, scale_i32: i32, text: &str) {
+        let scale = scale_i32.clamp(1, 16) as i64;
+        let color = color_bytes(color_u32);
         let cell_w = 8 * scale;
         let cell_h = 16 * scale;
-        let start_x = a.x as i64;
+        let start_x = x as i64;
         let mut pen_x = start_x;
-        let mut y = a.y as i64;
-        for &b in a.text.as_bytes() {
+        let mut y = y as i64;
+        for &b in text.as_bytes() {
             if b == b'\n' {
                 pen_x = start_x;
                 y += cell_h;

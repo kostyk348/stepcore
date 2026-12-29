@@ -36,7 +36,15 @@ enum sc_sys_kind {
     SC_KIND_RAND     = 6,
     SC_KIND_EXIT     = 7,
     SC_KIND_SLEEP    = 8,
-    SC_KIND_TRUNCATE = 9
+    SC_KIND_TRUNCATE = 9,
+    /* gfx2d (docs/ABI.md section 7, kinds 10..13): POSIX apps drive the same
+     * gfx2d command buffer as step cores. */
+    SC_KIND_GFX_FRAME           = 10,
+    SC_KIND_GFX_CREATE_TEXTURE  = 11,
+    SC_KIND_GFX_DESTROY_TEXTURE = 12,
+    SC_KIND_GFX_SIZE            = 13,
+    /* 14 SC_POLL_IN: non-blocking "is stdin readable?" (1 = yes/eof, 0 = no). */
+    SC_KIND_POLL_IN             = 14
 };
 
 /* 1 SC_WRITE {fd:i32, buf:u32, len:u32} */
@@ -110,6 +118,35 @@ typedef struct __attribute__((packed)) sc_truncate_args {
     int64_t  size;
 } sc_truncate_args_t;
 
+/* 10 SC_GFX_FRAME {ptr:u32, len:u32} -> EFF_GFX_FRAME (synchronous).
+ * `ptr` points at a gfx2d command buffer (docs/ABI.md section 10.1). */
+typedef struct __attribute__((packed)) sc_gfx_frame_args {
+    uint32_t ptr;
+    uint32_t len;
+} sc_gfx_frame_args_t;
+
+/* 11 SC_GFX_CREATE_TEXTURE {handle:u32, w:u32, h:u32, ptr:u32, len:u32}
+ * -> EFF_GFX_CREATE_TEXTURE (async); returns 0 or -errno. */
+typedef struct __attribute__((packed)) sc_gfx_create_texture_args {
+    uint32_t handle;
+    uint32_t w;
+    uint32_t h;
+    uint32_t ptr;
+    uint32_t len;
+} sc_gfx_create_texture_args_t;
+
+/* 12 SC_GFX_DESTROY_TEXTURE {handle:u32} -> EFF_GFX_DESTROY_TEXTURE (sync). */
+typedef struct __attribute__((packed)) sc_gfx_destroy_texture_args {
+    uint32_t handle;
+} sc_gfx_destroy_texture_args_t;
+
+/* 13 SC_GFX_SIZE {w_ptr:u32, h_ptr:u32} -> EFF_GFX_SIZE (async); writes
+ * u32 width and u32 height at the two pointers on resume. */
+typedef struct __attribute__((packed)) sc_gfx_size_args {
+    uint32_t w_ptr;
+    uint32_t h_ptr;
+} sc_gfx_size_args_t;
+
 #if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 _Static_assert(sizeof(sc_write_args_t) == 12, "sc_write_args size");
 _Static_assert(sizeof(sc_write_file_args_t) == 28, "sc_write_file_args size");
@@ -120,6 +157,10 @@ _Static_assert(sizeof(sc_tty_size_args_t) == 8, "sc_tty_size_args size");
 _Static_assert(sizeof(sc_exit_args_t) == 4, "sc_exit_args size");
 _Static_assert(sizeof(sc_sleep_args_t) == 4, "sc_sleep_args size");
 _Static_assert(sizeof(sc_truncate_args_t) == 16, "sc_truncate_args size");
+_Static_assert(sizeof(sc_gfx_frame_args_t) == 8, "sc_gfx_frame_args size");
+_Static_assert(sizeof(sc_gfx_create_texture_args_t) == 20, "sc_gfx_create_texture_args size");
+_Static_assert(sizeof(sc_gfx_destroy_texture_args_t) == 4, "sc_gfx_destroy_texture_args size");
+_Static_assert(sizeof(sc_gfx_size_args_t) == 8, "sc_gfx_size_args size");
 #endif
 
 #ifdef __cplusplus

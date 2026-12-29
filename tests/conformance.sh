@@ -15,6 +15,11 @@ if [ ! -d dist ]; then
 fi
 
 TMP="$(mktemp -d)"
+# On Windows (MSYS) a native binary cannot open /tmp/... paths; the mixed form
+# C:/... is understood by both the shell and native executables.
+if command -v cygpath >/dev/null 2>&1; then
+  TMP="$(cygpath -m "$TMP")"
+fi
 trap 'rm -rf "$TMP"' EXIT
 PASS=0
 FAIL=0
@@ -162,6 +167,30 @@ check "mandel: PNG snapshot written" $? "missing $TMP/md.png"
 "$BIN" replay dist/mandel.wasm --trace "$TMP/md.sctrace" --sandbox "$TMP/replay-md" --gfx > "$TMP/replay-md.out"
 grep -q "MATCH" "$TMP/replay-md.out"
 check "mandel: trace replay MATCH" $? "$(cat "$TMP/replay-md.out")"
+
+# --- 3b. spout: real SDL 1.2 game rebuilt from source (POSIX + gfx shim) ----
+cat > "$TMP/spout.script" <<'EOF'
+key enter
+key a
+eof
+EOF
+OUT="$("$BIN" run dist/spout.wasm --gfx --shot "$TMP/spout.png" --script "$TMP/spout.script" --sandbox "$TMP/gfx-spout" --trace "$TMP/spout.sctrace" --json)"
+echo "$OUT" | grep -q '"exit":0'
+check "spout: SDL game exits 0" $? "$OUT"
+echo "$OUT" | grep -q '"fault":null'
+check "spout: no fault" $? "$OUT"
+echo "$OUT" | grep -qE '"frames_presented":[1-9]'
+check "spout: SDL_Flip presented frames" $? "$OUT"
+[ -s "$TMP/spout.png" ]
+check "spout: PNG snapshot written" $? "missing $TMP/spout.png"
+"$BIN" run dist/spout.wasm --gfx --shot "$TMP/spout2.png" --script "$TMP/spout.script" --sandbox "$TMP/gfx-spout2" --json >/dev/null 2>&1
+cmp -s "$TMP/spout.png" "$TMP/spout2.png"
+check "spout: two runs produce byte-identical PNG (determinism)" $? "PNG bytes differ"
+"$BIN" replay dist/spout.wasm --trace "$TMP/spout.sctrace" --sandbox "$TMP/replay-spout" --gfx --shot "$TMP/spout-replay.png" > "$TMP/replay-spout.out"
+grep -q "MATCH" "$TMP/replay-spout.out"
+check "spout: trace replay MATCH" $? "$(cat "$TMP/replay-spout.out")"
+cmp -s "$TMP/spout.png" "$TMP/spout-replay.png"
+check "spout: replay reproduces byte-identical PNG snapshot" $? "replay PNG differs from live PNG"
 
 # --- 4. budget report --------------------------------------------------------
 "$BIN" budget dist/hello-step.wasm --script "$TMP/hello.script" --sandbox "$TMP/budget-hello" --json > "$TMP/budget.json"

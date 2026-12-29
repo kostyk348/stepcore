@@ -24,6 +24,13 @@ pub mod sc {
     pub const EXIT: i32 = 7;
     pub const SLEEP: i32 = 8;
     pub const TRUNCATE: i32 = 9;
+    /// gfx2d from POSIX apps (docs/ABI.md §7, kinds 10..13).
+    pub const GFX_FRAME: i32 = 10;
+    pub const GFX_CREATE_TEXTURE: i32 = 11;
+    pub const GFX_DESTROY_TEXTURE: i32 = 12;
+    pub const GFX_SIZE: i32 = 13;
+    /// Non-blocking stdin readiness poll (kind 14): 1 = readable/eof, 0 = no.
+    pub const POLL_IN: i32 = 14;
 }
 
 /// POSIX errno values returned as negative numbers from `sc.sys`.
@@ -49,6 +56,111 @@ pub fn io_err_to_errno(code: u32) -> i32 {
         io_err::UNSUPPORTED => errno::ENOSYS,
         io_err::BACKPRESSURE => errno::EAGAIN,
         _ => errno::EIO,
+    }
+}
+
+/// Recycled payload buffers for frames in flight (outbox, input queue, replies).
+/// `take` copies bytes into a recycled buffer; `give` returns a consumed frame's
+/// payload for reuse. With a warmed pool the step hot path allocates nothing
+/// for reply/effect payloads.
+#[derive(Default)]
+pub struct PayloadPool {
+    free: Vec<Vec<u8>>,
+}
+
+impl PayloadPool {
+    /// Pre-seed `n` buffers of `each` bytes (warm-up at runtime construction).
+    pub fn with_capacity(n: usize, each: usize) -> PayloadPool {
+        let mut free = Vec::with_capacity(n);
+        for _ in 0..n {
+            free.push(Vec::with_capacity(each));
+        }
+        PayloadPool { free }
+    }
+
+    /// Copy `bytes` into a recycled buffer that fits them (smallest free buffer
+    /// with enough capacity); if none fits, the largest free buffer is grown, or
+    /// a fresh one is created.
+    pub fn take(&mut self, bytes: &[u8]) -> Vec<u8> {
+        let need = bytes.len();
+        let mut best: Option<usize> = None;
+        for (i, v) in self.free.iter().enumerate() {
+            if v.capacity() >= need {
+                match best {
+                    Some(b) if self.free[b].capacity() <= v.capacity() => {}
+                    _ => best = Some(i),
+                }
+            }
+        }
+        let mut v = match best {
+            Some(i) => self.free.swap_remove(i),
+            None => self.free.pop().unwrap_or_default(),
+        };
+        v.clear();
+        if v.capacity() < need {
+            v.reserve(need - v.capacity());
+        }
+        v.extend_from_slice(bytes);
+        v
+    }
+
+    pub fn give(&mut self, mut v: Vec<u8>) {
+        if v.capacity() == 0 {
+            return;
+        }
+        v.clear();
+        self.free.push(v);
+    }
+
+    pub fn len(&self) -> usize {
+        self.free.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.free.is_empty()
+    }
+}
+
+/// Append-only log of `(level, line)` entries kept in one byte arena: pushing a
+/// line copies bytes into the arena (no per-line `String` allocation).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LogBuf {
+    arena: Vec<u8>,
+    index: Vec<(u8, u32, u32)>,
+}
+
+impl LogBuf {
+    pub fn with_capacity(bytes: usize, lines: usize) -> LogBuf {
+        LogBuf {
+            arena: Vec::with_capacity(bytes),
+            index: Vec::with_capacity(lines),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    pub fn push(&mut self, level: u8, line: &str) {
+        let off = self.arena.len();
+        self.arena.extend_from_slice(line.as_bytes());
+        self.index.push((level, off as u32, line.len() as u32));
+    }
+
+    /// `(level, line)` of entry `i`.
+    pub fn get(&self, i: usize) -> (u8, &str) {
+        let (level, off, len) = self.index[i];
+        let s = &self.arena[off as usize..off as usize + len as usize];
+        // Lines come from UTF-8 `&str`s (or validated UTF-8 from the ABI).
+        (level, std::str::from_utf8(s).unwrap_or(""))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (u8, &str)> + '_ {
+        (0..self.len()).map(move |i| self.get(i))
     }
 }
 
@@ -99,6 +211,8 @@ pub enum ResumeAction {
     StatOut { out: u32 },
     /// Write `cols:u16, rows:u16`; return 0.
     TtyOut { cols_ptr: u32, rows_ptr: u32 },
+    /// Write `w:u32, h:u32` (gfx viewport) at the two pointers; return 0.
+    GfxSize { w_ptr: u32, h_ptr: u32 },
     /// Resume with 0 after a sleep.
     Sleep,
 }
@@ -119,9 +233,13 @@ pub struct HostState {
     pub stdin_eof: bool,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
-    pub logs: Vec<(u8, String)>,
+    pub logs: LogBuf,
     pub trace: TraceLog,
-    pub audit: Vec<String>,
+    /// Audit lines (EFF_FS_WRITE records: idempotency key `req_id`, ABI §3).
+    pub audit: LogBuf,
+    /// Reusable payload buffers for frames in flight.
+    pub pool: PayloadPool,
+    audit_scratch: String,
     pub next_req: u64,
     pub rng_state: u32,
     pub exit_code: Option<i32>,
@@ -132,6 +250,17 @@ pub struct HostState {
     /// Replay: generated effects, compared with the recorded ones later.
     pub replay_generated: Vec<Frame>,
     pub effects_count: u64,
+    /// gfx effects emitted from POSIX syscalls, waiting for the runtime to
+    /// apply them to the attached sink (`Runtime::drain_posix_effects`).
+    pub pending_effects: Vec<Frame>,
+    /// Replies produced while applying POSIX gfx effects (create texture /
+    /// size), consumed by the POSIX machine to resume the suspended call.
+    pub posix_replies: VecDeque<Frame>,
+    /// Replay: kinds of the recorded effect stream, in recorded order.
+    /// `replay_recorded_len` is the index of the next effect the recorded
+    /// run emitted; it is used to answer `POLL_IN` like the live run did.
+    pub replay_effect_kinds: Vec<u16>,
+    pub replay_stdin_wanted: bool,
 }
 
 impl HostState {
@@ -145,9 +274,11 @@ impl HostState {
             stdin_eof: false,
             stdout: Vec::new(),
             stderr: Vec::new(),
-            logs: Vec::new(),
-            trace: TraceLog::default(),
-            audit: Vec::new(),
+            logs: LogBuf::with_capacity(64 * 1024, 512),
+            trace: TraceLog::with_capacity(384 * 1024, 512),
+            audit: LogBuf::with_capacity(8 * 1024, 128),
+            pool: PayloadPool::with_capacity(16, 256),
+            audit_scratch: String::with_capacity(128),
             next_req: 0,
             rng_state: rng,
             exit_code: None,
@@ -155,6 +286,10 @@ impl HostState {
             replay_inputs: VecDeque::new(),
             replay_generated: Vec::new(),
             effects_count: 0,
+            pending_effects: Vec::new(),
+            posix_replies: VecDeque::new(),
+            replay_effect_kinds: Vec::new(),
+            replay_stdin_wanted: false,
         }
     }
 
@@ -179,6 +314,12 @@ impl HostState {
         self.effects_count += 1;
         if self.cfg.replay {
             self.replay_generated.push(frame.clone());
+            // Replay: the recorded run called read(0) right when its next
+            // effect was STREAM_IN; mirror that for POLL_IN so the guest
+            // takes the same branch (the reply itself comes from the trace).
+            let next = self.replay_generated.len();
+            self.replay_stdin_wanted =
+                self.replay_effect_kinds.get(next) == Some(&effect::STREAM_IN);
         }
     }
 
@@ -188,7 +329,7 @@ impl HostState {
     }
 
     fn log(&mut self, level: u8, msg: &str) {
-        self.logs.push((level, msg.to_string()));
+        self.logs.push(level, msg);
     }
 
     fn push_stdout(&mut self, fd: u8, data: &[u8]) {
@@ -206,6 +347,78 @@ impl HostState {
 
     pub fn reply_err(req_id: u64, code: u32) -> Frame {
         Frame::new(input::IO_ERR, req_id, abi::payload_io_err(code, ""))
+    }
+
+    // ---- pooled replies (step-core hot path: payload buffers are recycled) ----
+
+    /// `IN_IO_OK` whose payload is copied into a recycled buffer.
+    pub fn pooled_reply_ok(&mut self, req_id: u64, payload: &[u8]) -> Frame {
+        let p = self.pool.take(payload);
+        Frame::new(input::IO_OK, req_id, p)
+    }
+
+    /// `IN_IO_OK` taking ownership of a buffer (already taken from the pool).
+    pub fn reply_ok_vec(req_id: u64, payload: Vec<u8>) -> Frame {
+        Frame::new(input::IO_OK, req_id, payload)
+    }
+
+    /// `IN_IO_ERR(code)` with an empty message, payload from the pool.
+    pub fn pooled_reply_err(&mut self, req_id: u64, code: u32) -> Frame {
+        let mut b = [0u8; 4];
+        b.copy_from_slice(&code.to_le_bytes());
+        let p = self.pool.take(&b);
+        Frame::new(input::IO_ERR, req_id, p)
+    }
+
+    /// Recycle a consumed frame's payload buffer for reuse.
+    pub fn recycle(&mut self, frame: Frame) {
+        self.pool.give(frame.payload);
+    }
+
+    /// Record an `EFF_FS_WRITE` audit line without allocating per line.
+    pub fn audit_fs_write(&mut self, path: &str, offset: u64, bytes: u32, req_id: u64) {
+        use std::fmt::Write as _;
+        let mut s = std::mem::take(&mut self.audit_scratch);
+        s.clear();
+        let _ = write!(
+            s,
+            "fs_write path={} offset={} bytes={} req={}",
+            path, offset, bytes, req_id
+        );
+        self.audit.push(0, &s);
+        self.audit_scratch = s;
+    }
+
+    /// Pooled `fs_write_reply`: writes the file, audits `req_id`, replies with
+    /// `written:u32`.
+    pub fn fs_write_reply_pooled(
+        &mut self,
+        path: &str,
+        offset: u64,
+        data: &[u8],
+        req_id: u64,
+    ) -> Frame {
+        match self.policy.write(path, offset, data) {
+            Ok(n) => {
+                self.audit_fs_write(path, offset, n, req_id);
+                let b = n.to_le_bytes();
+                self.pooled_reply_ok(req_id, &b)
+            }
+            Err(code) => self.pooled_reply_err(req_id, code),
+        }
+    }
+
+    /// Pooled `fs_stat_reply`: replies with `size:u64, kind:u8`.
+    pub fn fs_stat_reply_pooled(&mut self, path: &str, req_id: u64) -> Frame {
+        match self.policy.stat(path) {
+            Ok((size, kind)) => {
+                let mut b = [0u8; 9];
+                b[..8].copy_from_slice(&size.to_le_bytes());
+                b[8] = kind;
+                self.pooled_reply_ok(req_id, &b)
+            }
+            Err(code) => self.pooled_reply_err(req_id, code),
+        }
     }
 
     // ---- file / stream effect execution (used for step cores & replay-free host helpers)
@@ -289,10 +502,91 @@ impl HostState {
                 Ok(HostAction::Suspend)
             }
             sc::TRUNCATE => self.sys_truncate(&args, memory),
+            sc::GFX_FRAME => self.sys_gfx_frame(&args, memory),
+            sc::GFX_CREATE_TEXTURE => self.sys_gfx_create_texture(&args, memory),
+            sc::GFX_DESTROY_TEXTURE => self.sys_gfx_destroy_texture(&args),
+            sc::GFX_SIZE => self.sys_gfx_size(&args),
+            sc::POLL_IN => {
+                // Replay: mirror what the recorded run saw — stdin was ready
+                // exactly when the next recorded effect was a STREAM_IN.
+                let ready = if self.cfg.replay {
+                    self.replay_stdin_wanted
+                } else {
+                    self.stdin_eof || !self.stdin.is_empty()
+                };
+                Ok(HostAction::Return(vec![Val::I32(if ready {
+                    1
+                } else {
+                    0
+                })]))
+            }
             other => Ok(HostAction::Return(vec![Val::I32(
                 -errno::ENOSYS + 0 * other,
             )])),
         }
+    }
+
+    // ---- gfx2d from POSIX apps (docs/ABI.md §7 kinds 10..13) ----------------
+    // Synchronous gfx effects (frame, destroy texture) are recorded and queued
+    // in `pending_effects`; the runtime applies them to the sink right after
+    // the syscall returns. Async ones (create texture, viewport size) suspend
+    // the call and are answered through `posix_replies`.
+
+    fn sys_gfx_frame(&mut self, args: &[u8], memory: &[u8]) -> Result<HostAction, Trap> {
+        let ptr = get_u32(args, 0)?;
+        let len = get_u32(args, 4)?;
+        let bytes = read_mem(memory, ptr, len)?;
+        let f = Frame::new(effect::GFX_FRAME, 0, bytes);
+        self.record_effect(&f);
+        self.pending_effects.push(f);
+        Ok(HostAction::Return(vec![Val::I32(0)]))
+    }
+
+    fn sys_gfx_create_texture(&mut self, args: &[u8], memory: &[u8]) -> Result<HostAction, Trap> {
+        let handle = get_u32(args, 0)?;
+        let w = get_u32(args, 4)?;
+        let h = get_u32(args, 8)?;
+        let ptr = get_u32(args, 12)?;
+        let len = get_u32(args, 16)?;
+        let px = read_mem(memory, ptr, len)?;
+        let payload = abi::gfx::payload_gfx_create_texture(handle, w as u16, h as u16, &px);
+        let req = self.alloc_req();
+        let f = Frame::new(effect::GFX_CREATE_TEXTURE, req, payload);
+        self.record_effect(&f);
+        self.pending_effects.push(f);
+        self.pending = Some(PendingSys {
+            req_id: req,
+            action: ResumeAction::ReturnValue,
+            wake_ms: 0,
+        });
+        Ok(HostAction::Suspend)
+    }
+
+    fn sys_gfx_destroy_texture(&mut self, args: &[u8]) -> Result<HostAction, Trap> {
+        let handle = get_u32(args, 0)?;
+        let f = Frame::new(
+            effect::GFX_DESTROY_TEXTURE,
+            0,
+            abi::gfx::payload_gfx_destroy_texture(handle),
+        );
+        self.record_effect(&f);
+        self.pending_effects.push(f);
+        Ok(HostAction::Return(vec![Val::I32(0)]))
+    }
+
+    fn sys_gfx_size(&mut self, args: &[u8]) -> Result<HostAction, Trap> {
+        let w_ptr = get_u32(args, 0)?;
+        let h_ptr = get_u32(args, 4)?;
+        let req = self.alloc_req();
+        let f = Frame::new(effect::GFX_SIZE, req, Vec::new());
+        self.record_effect(&f);
+        self.pending_effects.push(f);
+        self.pending = Some(PendingSys {
+            req_id: req,
+            action: ResumeAction::GfxSize { w_ptr, h_ptr },
+            wake_ms: 0,
+        });
+        Ok(HostAction::Suspend)
     }
 
     fn sys_write(&mut self, args: &[u8], memory: &mut [u8]) -> Result<HostAction, Trap> {
@@ -463,7 +757,7 @@ impl HostState {
         self.finish_io(&reply, ResumeAction::TtyOut { cols_ptr, rows_ptr }, memory)
     }
 
-    fn take_replay_reply(&mut self, req_id: u64) -> Result<Frame, Trap> {
+    pub fn take_replay_reply(&mut self, req_id: u64) -> Result<Frame, Trap> {
         let f = self
             .replay_inputs
             .pop_front()
@@ -539,6 +833,13 @@ impl HostState {
                     .map_err(|e| Trap::new(format!("bad tty reply: {e}")))?;
                 write_mem(memory, *cols_ptr as usize, &cols.to_le_bytes())?;
                 write_mem(memory, *rows_ptr as usize, &rows.to_le_bytes())?;
+                Ok(0)
+            }
+            ResumeAction::GfxSize { w_ptr, h_ptr } => {
+                let (w, h) = abi::gfx::parse_gfx_size_reply(p)
+                    .map_err(|e| Trap::new(format!("bad gfx size reply: {e}")))?;
+                write_mem(memory, *w_ptr as usize, &w.to_le_bytes())?;
+                write_mem(memory, *h_ptr as usize, &h.to_le_bytes())?;
                 Ok(0)
             }
             ResumeAction::Sleep => Ok(0),

@@ -16,6 +16,7 @@ use script::{key_to_bytes, key_to_code, parse_script, Cmd};
 use stepcore_abi::gfx::GfxCmd;
 use stepcore_abi::{Manifest, Personality, TraceLog};
 use stepcore_gfx::{Framebuffer, Renderer};
+use stepcore_rt::host::LogBuf;
 use stepcore_rt::{GfxSink, HostConfig, PumpOutcome, ReplayReport, Runtime, RuntimeOpts};
 
 // ---- counting allocator (budget measurement) -------------------------------
@@ -49,6 +50,11 @@ fn allocs() -> u64 {
     ALLOCS.load(Ordering::Relaxed)
 }
 
+/// `--shot-every DIR`: dump every presented gfx frame as a PNG sequence
+/// (`frame-00001.png`, ...), used by `tools/make_gif.py` to build docs GIFs.
+static SHOT_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+static SHOT_N: AtomicU64 = AtomicU64::new(0);
+
 /// Headless gfx2d sink: a shared software renderer the CLI snapshots after the run.
 struct HeadlessGfx {
     renderer: Rc<RefCell<Renderer>>,
@@ -65,6 +71,20 @@ impl GfxSink for HeadlessGfx {
     }
     fn draw_frame(&mut self, cmds: &[GfxCmd], _now_ms: u64) -> Result<bool, String> {
         Ok(self.renderer.borrow_mut().draw_cmds(cmds)?.presented)
+    }
+    fn draw_packet(&mut self, payload: &[u8], _now_ms: u64) -> Result<bool, String> {
+        let mut r = self.renderer.borrow_mut();
+        let presented = r.draw_packet(payload)?.presented;
+        if presented {
+            if let Some(dir) = SHOT_DIR.get() {
+                let n = SHOT_N.fetch_add(1, Ordering::Relaxed) + 1;
+                let fb = r.framebuffer();
+                let png = stepcore_gfx::encode_png(fb.width, fb.height, &fb.rgba);
+                let path = dir.join(format!("frame-{:05}.png", n));
+                let _ = fs::write(&path, &png);
+            }
+        }
+        Ok(presented)
     }
     fn size(&self) -> (u32, u32) {
         let r = self.renderer.borrow();
@@ -142,13 +162,17 @@ struct RunOut {
     exit: Option<i32>,
     fault: Option<String>,
     trace: TraceLog,
-    logs: Vec<(u8, String)>,
+    logs: LogBuf,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     steps: u64,
     step_times_ns: Vec<u64>,
     effects: u64,
     allocs: u64,
+    /// allocations counted inside steps after the 3-step warm-up, and how many
+    /// steps that window covered (0 = run never reached the warm-up)
+    steady_allocs: u64,
+    steady_steps: u64,
     memory_peak_pages: u32,
     waiting_stdin: bool,
     screen: String,
@@ -196,12 +220,15 @@ fn run_script(
     let allocs0 = allocs();
     let mut printed_logs = 0usize;
     let mut memory_peak_pages = rt.inst.memory_pages();
+    // Steady-state window: after 3 warm-up steps, count allocations that happen
+    // while steps run (shows the hot path does not allocate per step).
+    let mut steady_base: Option<(u64, u64)> = None;
 
     macro_rules! flush_logs {
         () => {
             if print_logs {
                 while printed_logs < rt.host.logs.len() {
-                    let (lvl, msg) = &rt.host.logs[printed_logs];
+                    let (lvl, msg) = rt.host.logs.get(printed_logs);
                     println!("[log:{}] {}", lvl, msg);
                     printed_logs += 1;
                 }
@@ -215,6 +242,9 @@ fn run_script(
             let p = rt.inst.memory_pages();
             if p > memory_peak_pages {
                 memory_peak_pages = p;
+            }
+            if steady_base.is_none() && rt.steps >= 3 {
+                steady_base = Some((allocs(), rt.steps));
             }
             flush_logs!();
             o
@@ -269,23 +299,31 @@ fn run_script(
     }
 
     let allocs_used = allocs().saturating_sub(allocs0);
+    let (steady_allocs, steady_steps) = match steady_base {
+        Some((a0, s0)) if rt.steps > s0 => (allocs().saturating_sub(a0), rt.steps - s0),
+        _ => (0, 0),
+    };
     let wall = t_wall.elapsed().as_nanos();
-    let stdout = rt.host.stdout.clone();
+    let waiting_stdin = rt.waiting_for_stdin();
+    let stdout = std::mem::take(&mut rt.host.stdout);
+    let stderr = std::mem::take(&mut rt.host.stderr);
     let mut scr = Screen::new(tty_cols, tty_rows);
     scr.feed(&stdout);
     let mut out = RunOut {
         exit: rt.exit_code,
         fault: rt.fault.clone(),
-        trace: rt.host.trace.clone(),
-        logs: rt.host.logs.clone(),
+        trace: std::mem::take(&mut rt.host.trace),
+        logs: std::mem::take(&mut rt.host.logs),
         stdout,
-        stderr: rt.host.stderr.clone(),
+        stderr,
         steps: rt.steps,
-        step_times_ns: rt.step_times_ns.clone(),
+        step_times_ns: std::mem::take(&mut rt.step_times_ns),
         effects: rt.host.effects_count,
         allocs: allocs_used,
+        steady_allocs,
+        steady_steps,
         memory_peak_pages,
-        waiting_stdin: rt.waiting_for_stdin(),
+        waiting_stdin,
         screen: String::new(),
         total_wall_ns: wall,
         gfx_enabled: gfx_renderer.is_some(),
@@ -450,6 +488,8 @@ fn cmd_budget(args: &[String]) -> i32 {
     let mut steps = 0u64;
     let mut effects = 0u64;
     let mut total_allocs = 0u64;
+    let mut total_steady_allocs = 0u64;
+    let mut total_steady_steps = 0u64;
     let mut wall_ns = 0u128;
     let mut mem_peak = 0u32;
     let mut exit = None;
@@ -475,6 +515,8 @@ fn cmd_budget(args: &[String]) -> i32 {
                 steps += o.steps;
                 effects += o.effects;
                 total_allocs += o.allocs;
+                total_steady_allocs += o.steady_allocs;
+                total_steady_steps += o.steady_steps;
                 wall_ns += o.total_wall_ns;
                 mem_peak = mem_peak.max(o.memory_peak_pages);
                 exit = o.exit;
@@ -500,11 +542,16 @@ fn cmd_budget(args: &[String]) -> i32 {
     } else {
         0.0
     };
+    let steady_per_step = if total_steady_steps > 0 {
+        total_steady_allocs as f64 / total_steady_steps as f64
+    } else {
+        0.0
+    };
     let rss = rss_kb();
     let module_size = app.wasm.len();
     if json {
         println!(
-            "{{\"app\":\"{}\",\"runs\":{},\"module_bytes\":{},\"steps\":{},\"effects\":{},\"step_us\":{{\"mean\":{:.3},\"p50\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\"host_allocs\":{},\"host_allocs_per_step\":{:.3},\"guest_mem_peak_pages\":{},\"guest_mem_peak_bytes\":{},\"rss_kb\":{},\"wall_ms\":{:.2},\"exit\":{},\"fault\":{}}}",
+            "{{\"app\":\"{}\",\"runs\":{},\"module_bytes\":{},\"steps\":{},\"effects\":{},\"step_us\":{{\"mean\":{:.3},\"p50\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\"host_allocs\":{},\"host_allocs_per_step\":{:.3},\"host_allocs_steady\":{},\"host_allocs_steady_steps\":{},\"host_allocs_steady_per_step\":{:.3},\"guest_mem_peak_pages\":{},\"guest_mem_peak_bytes\":{},\"rss_kb\":{},\"wall_ms\":{:.2},\"exit\":{},\"fault\":{}}}",
             app.manifest.name,
             runs,
             module_size,
@@ -516,6 +563,9 @@ fn cmd_budget(args: &[String]) -> i32 {
             max_t,
             total_allocs,
             allocs_per_step,
+            total_steady_allocs,
+            total_steady_steps,
+            steady_per_step,
             mem_peak,
             mem_peak as u64 * 65536,
             rss,
@@ -535,6 +585,10 @@ fn cmd_budget(args: &[String]) -> i32 {
         println!(
             "  host allocs          {} total, {:.3} per step",
             total_allocs, allocs_per_step
+        );
+        println!(
+            "  host allocs steady   {} over {} steps after 3-step warm-up, {:.3} per step",
+            total_steady_allocs, total_steady_steps, steady_per_step
         );
         println!(
             "  guest memory peak    {} pages ({} bytes)",
@@ -811,6 +865,24 @@ fn cmd_run(args: &[String]) -> i32 {
                 }
                 gfx = true;
             }
+            "--shot-every" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => {
+                        let dir = PathBuf::from(v);
+                        if let Err(e) = fs::create_dir_all(&dir) {
+                            eprintln!("--shot-every: cannot create {}: {}", dir.display(), e);
+                            return 2;
+                        }
+                        let _ = SHOT_DIR.set(dir);
+                    }
+                    None => {
+                        eprintln!("--shot-every needs a DIR");
+                        return 2;
+                    }
+                }
+                gfx = true;
+            }
             "--no-auto-clock" => no_auto_clock = true,
             s if s.starts_with("--") => {
                 eprintln!("unknown flag {}", s);
@@ -995,7 +1067,14 @@ fn cmd_demo(_args: &[String]) -> i32 {
         return 2;
     }
     let mut apps: std::collections::BTreeMap<String, App> = std::collections::BTreeMap::new();
-    for name in ["hello-step", "kilo", "game2048", "breakout", "mandel"] {
+    for name in [
+        "hello-step",
+        "kilo",
+        "game2048",
+        "breakout",
+        "mandel",
+        "spout",
+    ] {
         let p = dist.join(format!("{}.wasm", name));
         match load_app(p.to_str().unwrap_or(name)) {
             Ok(a) => {
@@ -1334,6 +1413,80 @@ fn cmd_demo(_args: &[String]) -> i32 {
         }
     }
 
+    // ---- 4b. spout: real SDL 1.2 game rebuilt from source, POSIX + gfx2d shim ----
+    if let Some(app) = apps.get("spout") {
+        let sb = demo_sandbox("spout");
+        let script = "key enter\nkey a\ntick 16\nkey right\ntick 16\nkey a\neof\n";
+        match run_script(
+            app,
+            script,
+            &sb,
+            HostConfig::default(),
+            None,
+            &[],
+            false,
+            Some((640, 480)),
+        ) {
+            Ok(o) => {
+                c.add(
+                    "spout: SDL 1.2 game runs under POSIX+gfx shim, clean exit",
+                    o.fault.is_none() && o.exit == Some(0) && o.frames_presented > 0,
+                    format!(
+                        "fault={:?} exit={:?} frames={} effects={}",
+                        o.fault, o.exit, o.frames_presented, o.effects
+                    ),
+                );
+                if let Some(f) = &o.presented {
+                    let mut white = 0u32;
+                    let mut dark = 0u32;
+                    let mut colored = 0u32;
+                    for px in f.rgba.chunks_exact(4) {
+                        let (r, g, b) = (px[0], px[1], px[2]);
+                        if (r, g, b) == (255, 255, 255) {
+                            white += 1;
+                        } else if (r as u32) + (g as u32) + (b as u32) < 150 {
+                            dark += 1;
+                        } else if r != g || g != b {
+                            colored += 1;
+                        }
+                    }
+                    c.add(
+                        "spout: 640x480 frame has white field, dark borders/ship, colored grains",
+                        f.width == 640 && f.height == 480 && white > 100_000 && dark > 1_000,
+                        format!("white={} dark={} colored={}", white, dark, colored),
+                    );
+                } else {
+                    c.add(
+                        "spout: 640x480 frame has white field, dark borders/ship, colored grains",
+                        false,
+                        "no presented frame",
+                    );
+                }
+                let r_rep = Rc::new(RefCell::new(Renderer::new(640, 480)));
+                let mut opts = RuntimeOpts::new(sb.clone());
+                opts.args = vec![app.manifest.name.clone()];
+                let rep = Runtime::replay_with_gfx(
+                    &app.manifest,
+                    &app.wasm,
+                    &o.trace,
+                    opts,
+                    Some(Box::new(HeadlessGfx {
+                        renderer: r_rep.clone(),
+                    })),
+                );
+                c.add(
+                    "spout: trace replay matches",
+                    matches!(&rep, Ok(r) if r.matched),
+                    format!(
+                        "replay={:?}",
+                        rep.as_ref().map(|r| (r.matched, r.first_mismatch.clone()))
+                    ),
+                );
+            }
+            Err(e) => c.add("spout: runs", false, e),
+        }
+    }
+
     // ---- 4. budget numbers ---------------------------------------------------
     if let Some(app) = apps.get("hello-step") {
         let sb = demo_sandbox("budget");
@@ -1351,13 +1504,14 @@ fn cmd_demo(_args: &[String]) -> i32 {
             let mut times = o.step_times_ns.clone();
             times.sort_unstable();
             println!(
-                "budget hello-step: steps={} effects={} step_p50={:.2}us step_p99={:.2}us host_allocs={} ({:.2}/step) mem_peak={} pages module={} bytes rss={} kB",
+                "budget hello-step: steps={} effects={} step_p50={:.2}us step_p99={:.2}us host_allocs={} ({:.2}/step, steady {:.2}/step) mem_peak={} pages module={} bytes rss={} kB",
                 o.steps,
                 o.effects,
                 percentile(&times, 0.5) as f64 / 1000.0,
                 percentile(&times, 0.99) as f64 / 1000.0,
                 o.allocs,
                 if o.steps > 0 { o.allocs as f64 / o.steps as f64 } else { 0.0 },
+                if o.steady_steps > 0 { o.steady_allocs as f64 / o.steady_steps as f64 } else { 0.0 },
                 o.memory_peak_pages,
                 app.wasm.len(),
                 rss_kb()

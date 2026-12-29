@@ -25,6 +25,13 @@ PASS mandel: exits 0 on q
 PASS mandel: re-rendered frames presented
 PASS mandel: PNG snapshot written
 PASS mandel: trace replay MATCH
+PASS spout: SDL game exits 0
+PASS spout: no fault
+PASS spout: SDL_Flip presented frames
+PASS spout: PNG snapshot written
+PASS spout: two runs produce byte-identical PNG (determinism)
+PASS spout: trace replay MATCH
+PASS spout: replay reproduces byte-identical PNG snapshot
 PASS budget report JSON generated
 ---
-28 passed, 0 failed
+35 passed, 0 failed

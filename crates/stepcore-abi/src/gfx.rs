@@ -82,69 +82,105 @@ fn need_i32(b: &[u8], off: usize) -> Result<i32, AbiError> {
     Ok(need_u32(b, off)? as i32)
 }
 
-pub fn decode_gfx_frame(bytes: &[u8]) -> Result<Vec<GfxCmd>, AbiError> {
-    if bytes.len() > FRAME_CAP {
-        return Err(AbiError::new(format!(
-            "gfx frame {} bytes exceeds FRAME_CAP {}",
-            bytes.len(),
-            FRAME_CAP
-        )));
-    }
-    let count = need_u32(bytes, 0)? as usize;
-    if count > MAX_CMDS {
-        return Err(AbiError::new(format!(
-            "gfx frame cmd_count {} exceeds MAX_CMDS {}",
-            count, MAX_CMDS
-        )));
-    }
-    let mut out = Vec::with_capacity(count.min(256));
-    let mut pos = 4usize;
-    for i in 0..count {
-        if pos + 8 > bytes.len() {
+/// Borrowed view of one gfx command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CmdRef<'a> {
+    pub op: u16,
+    pub flags: u16,
+    pub payload: &'a [u8],
+}
+
+/// Streaming decoder over an `EFF_GFX_FRAME` payload: yields borrowed
+/// commands and validates each payload shape (strict, same rules as
+/// `decode_gfx_frame`) without allocating. Call `finish()` after the loop to
+/// reject trailing bytes.
+pub struct FrameView<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+    total: u32,
+    seen: u32,
+}
+
+impl<'a> FrameView<'a> {
+    pub fn new(bytes: &'a [u8]) -> Result<FrameView<'a>, AbiError> {
+        if bytes.len() > FRAME_CAP {
             return Err(AbiError::new(format!(
-                "gfx frame truncated before cmd {} at offset {}",
-                i, pos
+                "gfx frame {} bytes exceeds FRAME_CAP {}",
+                bytes.len(),
+                FRAME_CAP
             )));
         }
-        let op = u16::from_le_bytes([bytes[pos], bytes[pos + 1]]);
-        let flags = u16::from_le_bytes([bytes[pos + 2], bytes[pos + 3]]);
+        let count = need_u32(bytes, 0)? as u32;
+        if count as usize > MAX_CMDS {
+            return Err(AbiError::new(format!(
+                "gfx frame cmd_count {} exceeds MAX_CMDS {}",
+                count, MAX_CMDS
+            )));
+        }
+        Ok(FrameView {
+            bytes,
+            pos: 4,
+            total: count,
+            seen: 0,
+        })
+    }
+
+    pub fn count(&self) -> u32 {
+        self.total
+    }
+
+    /// Next validated command, or `None` when the declared count is exhausted.
+    pub fn next(&mut self) -> Result<Option<CmdRef<'a>>, AbiError> {
+        if self.seen >= self.total {
+            return Ok(None);
+        }
+        let i = self.seen;
+        if self.pos + 8 > self.bytes.len() {
+            return Err(AbiError::new(format!(
+                "gfx frame truncated before cmd {} at offset {}",
+                i, self.pos
+            )));
+        }
+        let op = u16::from_le_bytes([self.bytes[self.pos], self.bytes[self.pos + 1]]);
+        let flags = u16::from_le_bytes([self.bytes[self.pos + 2], self.bytes[self.pos + 3]]);
         let len = u32::from_le_bytes([
-            bytes[pos + 4],
-            bytes[pos + 5],
-            bytes[pos + 6],
-            bytes[pos + 7],
+            self.bytes[self.pos + 4],
+            self.bytes[self.pos + 5],
+            self.bytes[self.pos + 6],
+            self.bytes[self.pos + 7],
         ]) as usize;
-        pos += 8;
-        let end = pos
+        self.pos += 8;
+        let end = self
+            .pos
             .checked_add(len)
             .ok_or_else(|| AbiError::new("gfx cmd length overflow"))?;
-        if end > bytes.len() {
+        if end > self.bytes.len() {
             return Err(AbiError::new(format!(
                 "gfx cmd {} payload len {} exceeds frame ({} bytes left)",
                 i,
                 len,
-                bytes.len() - pos
+                self.bytes.len() - self.pos
             )));
         }
-        let payload = bytes[pos..end].to_vec();
-        pos = end;
-        let cmd = GfxCmd { op, flags, payload };
+        let payload = &self.bytes[self.pos..end];
+        self.pos = end;
+        self.seen += 1;
         // validate payload shape now (parse, don't validate)
-        match cmd.op {
+        match op {
             OP_CLEAR => {
-                parse_clear(&cmd.payload)?;
+                parse_clear(payload)?;
             }
             OP_RECT => {
-                parse_rect(&cmd.payload)?;
+                parse_rect(payload)?;
             }
             OP_SPRITE => {
-                parse_sprite(&cmd.payload)?;
+                parse_sprite(payload)?;
             }
             OP_TEXT => {
-                parse_text(&cmd.payload)?;
+                parse_text_ref(payload)?;
             }
             OP_PRESENT => {
-                if !cmd.payload.is_empty() {
+                if !payload.is_empty() {
                     return Err(AbiError::new("GFX_PRESENT payload must be empty"));
                 }
             }
@@ -155,15 +191,33 @@ pub fn decode_gfx_frame(bytes: &[u8]) -> Result<Vec<GfxCmd>, AbiError> {
                 )));
             }
         }
-        out.push(cmd);
+        Ok(Some(CmdRef { op, flags, payload }))
     }
-    if pos != bytes.len() {
-        return Err(AbiError::new(format!(
-            "gfx frame has {} trailing bytes after {} cmds",
-            bytes.len() - pos,
-            count
-        )));
+
+    /// Reject trailing bytes after the declared commands.
+    pub fn finish(self) -> Result<(), AbiError> {
+        if self.pos != self.bytes.len() {
+            return Err(AbiError::new(format!(
+                "gfx frame has {} trailing bytes after {} cmds",
+                self.bytes.len() - self.pos,
+                self.total
+            )));
+        }
+        Ok(())
     }
+}
+
+pub fn decode_gfx_frame(bytes: &[u8]) -> Result<Vec<GfxCmd>, AbiError> {
+    let mut view = FrameView::new(bytes)?;
+    let mut out = Vec::with_capacity((view.count() as usize).min(256));
+    while let Some(c) = view.next()? {
+        out.push(GfxCmd {
+            op: c.op,
+            flags: c.flags,
+            payload: c.payload.to_vec(),
+        });
+    }
+    view.finish()?;
     Ok(out)
 }
 
@@ -285,6 +339,18 @@ pub fn parse_sprite(p: &[u8]) -> Result<SpriteArgs, AbiError> {
 }
 
 pub fn parse_text(p: &[u8]) -> Result<TextArgs, AbiError> {
+    let (x, y, color, scale, text) = parse_text_ref(p)?;
+    Ok(TextArgs {
+        x,
+        y,
+        color,
+        scale,
+        text: text.to_string(),
+    })
+}
+
+/// Borrowed `parse_text`: the text is a slice of `p` (no String allocation).
+pub fn parse_text_ref(p: &[u8]) -> Result<(i32, i32, u32, i32, &str), AbiError> {
     if p.len() < 20 {
         return Err(AbiError::new(format!(
             "GFX_TEXT payload shorter than 20 bytes: {}",
@@ -300,15 +366,14 @@ pub fn parse_text(p: &[u8]) -> Result<TextArgs, AbiError> {
         )));
     }
     let text = std::str::from_utf8(&p[20..])
-        .map_err(|e| AbiError::new(format!("GFX_TEXT utf8: {}", e)))?
-        .to_string();
-    Ok(TextArgs {
-        x: need_i32(p, 0)?,
-        y: need_i32(p, 4)?,
-        color: need_u32(p, 8)?,
-        scale: need_i32(p, 12)?,
+        .map_err(|e| AbiError::new(format!("GFX_TEXT utf8: {}", e)))?;
+    Ok((
+        need_i32(p, 0)?,
+        need_i32(p, 4)?,
+        need_u32(p, 8)?,
+        need_i32(p, 12)?,
         text,
-    })
+    ))
 }
 
 pub fn payload_gfx_create_texture(handle: u32, w: u16, h: u16, rgba: &[u8]) -> Vec<u8> {

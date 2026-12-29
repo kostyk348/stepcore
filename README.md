@@ -4,8 +4,8 @@
 
 ![banner](docs/banner.png)
 
-[![tests](https://img.shields.io/badge/tests-118%20rust%20%2B%2022%20demo%20%2B%2028%20conformance-brightgreen)](#tests-and-proof)
-[![version](https://img.shields.io/badge/version-0.2.0-blue)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-121%20rust%20%2B%2025%20demo%20%2B%2035%20conformance-brightgreen)](#tests-and-proof)
+[![version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-headless%20linux%20%2F%20wasm32-lightgrey)](#what-is-in-the-box)
 
@@ -23,10 +23,13 @@ map «Бюджетируемая платформа step + эффекты» (v0.
 
 This repository is a working slice through the map's stage 1: ABI 1.0 + a headless host, a
 zero-dependency continuable Wasm interpreter, a C libc-shim, a **gfx2d command buffer** with
-a software renderer and a desktop window host — plus five apps: the reference `hello-step`
-core, **breakout** (2D game) and **mandel** (Mandelbrot viewer utility) written against the
-gfx2d profile, and **kilo** (text editor) and **2048** (game) rebuilt from their original
-Linux sources.
+a software renderer and a desktop window host, and a **zero host allocations per step**
+steady-state hot path (0.000 allocs/step for step cores and gfx2d after warm-up, asserted by
+a counting-allocator test) — plus six apps: the reference `hello-step` core, **breakout** (2D
+game) and **mandel** (Mandelbrot viewer utility) written against the gfx2d profile, **kilo**
+(text editor) and **2048** (game) rebuilt from their original Linux sources, and **Spout**
+(a real SDL 1.2 game, rebuilt from its 2002 C sources against an SDL 1.2 shim that turns
+`SDL_Flip` into gfx2d effects).
 
 ## What is in the box
 
@@ -37,10 +40,11 @@ Linux sources.
 | `stepcore-wasm` | `crates/stepcore-wasm` | zero-dependency WebAssembly MVP parser/validator + interpreter with **suspend / resume / yield** (call stack is data) |
 | `stepcore-rt` | `crates/stepcore-rt` | process machines (step + POSIX), effect outbox (timeout, cancel, backpressure, ordering), `GfxSink` routing, capability policy, virtual clock, trace replay |
 | `stepcore-gfx` | `crates/stepcore-gfx` | zero-dependency integer software renderer (clear / rect / sprite / text, 8x16 bitmap font) + deterministic PNG writer/reader |
-| `stepcore` CLI | `crates/stepcore-cli` | headless host: `run`, `replay`, `budget`, `demo`, ANSI screen snapshot, `--gfx`/`--shot` PNG snapshots |
+| `stepcore` CLI | `crates/stepcore-cli` | headless host: `run`, `replay`, `budget`, `demo`, ANSI screen snapshot, `--gfx`/`--shot` PNG snapshots, `--shot-every DIR` frame dump |
 | `stepcore-window` | `crates/stepcore-window` | desktop window host (winit 0.30 + softbuffer 0.4 — the only crate with external deps): 60 Hz ticks, keyboard → `IN_KEY`, frames presented |
-| C SDK | `sdk/` | step-core SDK (`sdk/step-sdk/stepcore_sdk.h`), gfx2d SDK (`sdk/gfx2d/stepcore_gfx.h`), libc-shim + crt0 (`sdk/libc-shim/`), headers (`sdk/include/`) |
-| apps | `apps/`, `dist/` | `hello-step`, `breakout`, `mandel` (step cores), `kilo`, `game2048` (POSIX, vendored upstream sources, unmodified) |
+| C SDK | `sdk/` | step-core SDK (`sdk/step-sdk/stepcore_sdk.h`), gfx2d SDK (`sdk/gfx2d/stepcore_gfx.h`), libc-shim + crt0 (`sdk/libc-shim/`), **SDL 1.2 shim** (`sdk/sdl-shim/`), headers (`sdk/include/`) |
+| apps | `apps/`, `dist/` | `hello-step`, `breakout`, `mandel` (step cores), `kilo`, `game2048`, `spout` (POSIX, vendored upstream sources, unmodified) |
+| GIFs | `docs/gifs/`, `tools/make_gif.py` | animated captures rendered by the headless renderer from the real frame stream: Spout, breakout, mandel (encoder is zero-dependency Python) |
 
 Screens rendered by `stepcore run` from the real console byte stream:
 
@@ -54,6 +58,19 @@ gfx2d apps (step cores, rendered by the software renderer):
 |---|---|---|
 | ![breakout](docs/shots/breakout.png) | ![mandel](docs/shots/mandel.png) | ![window](docs/shots/breakout-window.png) |
 
+Spout — a real SDL 1.2 game (Kuni, 2002, MIT) rebuilt from its unmodified C sources against
+the SDL 1.2 shim (POSIX + gfx2d), rendered by the same software renderer:
+
+| spout, full frame | spout, zoomed play field |
+|---|---|
+| ![spout](docs/shots/spout.png) | ![spout zoom](docs/shots/spout-zoom.png) |
+
+Animated captures (`docs/gifs/`, built with `tools/make_gif.py` from `--shot-every DIR`):
+
+| Spout | breakout | mandel |
+|---|---|---|
+| ![spout gif](docs/gifs/spout.gif) | ![breakout gif](docs/gifs/breakout.gif) | ![mandel gif](docs/gifs/mandel.gif) |
+
 ## Quickstart
 
 Requirements: Rust ≥ 1.75, `clang` with the wasm32 target (`wasm-ld`), `llvm-nm` (for the
@@ -63,9 +80,9 @@ crates.io dependencies; only the desktop window host pulls `winit` + `softbuffer
 ```bash
 cargo build --release            # target/release/stepcore + stepcore-window
 bash tools/build-apps.sh         # rebuild dist/*.wasm from the C sources (clang -> wasm32)
-./target/release/stepcore demo   # end-to-end self-check: expect 22/22 checks passed
-cargo test --workspace           # 118 Rust tests
-bash tests/conformance.sh ./target/release/stepcore   # 28 conformance checks
+./target/release/stepcore demo   # end-to-end self-check: expect 25/25 checks passed
+cargo test --workspace           # 121 Rust tests
+bash tests/conformance.sh ./target/release/stepcore   # 35 conformance checks
 ```
 
 ### Run a ported app headlessly
@@ -99,6 +116,15 @@ printf 'tick 16\nkey space\ntick 16\nkey right\ntick 16\n' > /tmp/breakout.scrip
 ./target/release/stepcore-window dist/breakout.wasm
 #    X11 end-to-end proof (XTEST keys + window screenshot + clean exit):
 bash scripts/e2e_gfx_window.sh ./target/release/stepcore-window dist/breakout.wasm docs/shots/breakout-window.png
+
+# 8. spout: a real SDL 1.2 game (POSIX + SDL shim -> gfx2d), headless snapshot + replay
+printf 'key enter\nkey a\neof\n' > /tmp/spout.script
+./target/release/stepcore run dist/spout.wasm --gfx --shot /tmp/spout.png --script /tmp/spout.script --sandbox /tmp/sb-spout --trace /tmp/spout.sctrace
+./target/release/stepcore replay dist/spout.wasm --trace /tmp/spout.sctrace --gfx --shot /tmp/spout-replay.png
+
+# 9. animated GIF from a frame dump (frames written as PNG by the headless renderer)
+./target/release/stepcore run dist/breakout.wasm --gfx --shot-every /tmp/br-frames --script /tmp/breakout.script --sandbox /tmp/sb-gif
+python tools/make_gif.py /tmp/br-frames /tmp/breakout.gif --scale 2 --fps 12
 ```
 
 `run --json` prints a machine-readable summary (`exit`, `fault`, `steps`, `effects`, `logs`,
@@ -124,10 +150,10 @@ Escapes in `TEXT`/`NAME`: `\n \r \t \e \xNN \\ \"`; surrounding quotes are optio
 ## How it works
 
 ```
-apps:  hello-step (step core)                 kilo, game2048 (POSIX, rebuilt from C)
-             |                                     |
-sdk:   stepcore_sdk.h + gfx2d/stepcore_gfx.h        libc-shim (shim.c) + crt0.c
-             |                                       | one import: sc.sys(kind, ptr, len)
+apps:  hello-step (step core)                 kilo, game2048, spout (POSIX, rebuilt from C)
+             |                                     |            |
+sdk:   stepcore_sdk.h + gfx2d/stepcore_gfx.h        libc-shim + crt0   sdl-shim (SDL 1.2)
+             |                                       | one import: sc.sys(kind, ptr, len) 10..14
 ABI:   input_frame / effects_stream / manifest.json / gfx frame packet     (stepcore-abi)
              |                                       |
 runtime: step machine + GfxSink  |  POSIX machine (suspend on blocking syscalls)   (stepcore-rt)
@@ -162,6 +188,17 @@ Two personae on the same ABI (details in [docs/ABI.md](docs/ABI.md) and
    `gfx2d` degrades. A recorded trace replays the same frames and reproduces a **byte-identical
    PNG snapshot** (checked by demo and conformance).
 
+4. **SDL 1.2 shim over gfx2d** (`sdk/sdl-shim/`, POSIX personality) — real SDL 1.2 games are
+   rebuilt from source unchanged: `SDL_SetVideoMode` allocates a 16-bpp RGB565 surface in guest
+   memory (`SC_GFX_SIZE`, kind 13, asks the host for the viewport), `SDL_Flip` converts it to
+   RGBA8, uploads it as a texture (`SC_GFX_CREATE_TEXTURE`, kind 11, suspends the call), and
+   presents `CLEAR + SPRITE(whole viewport) + PRESENT` as one `EFF_GFX_FRAME`
+   (`SC_GFX_FRAME`, kind 10). `SDL_PollEvent` drains stdin (`SC_POLL_IN`, kind 14, readiness
+   probe so it never blocks) and maps bytes to SDL key events; `SDL_Delay`/`SDL_GetTicks` use
+   the virtual clock (`SC_SLEEP`, `SC_NOW_US`). These are the same gfx2d effects step cores
+   emit, so POSIX games go through the same outbox, renderer, PNG snapshot and trace replay.
+   Spout (below) is the proof object.
+
 Effect semantics implemented and tested in `crates/stepcore-rt/tests/semantics.rs`:
 
 - **determinism / replay** — same inputs → byte-identical trace; replay matches, tampered trace rejected;
@@ -174,23 +211,28 @@ Effect semantics implemented and tested in `crates/stepcore-rt/tests/semantics.r
 - **partial I/O** — `FS_READ` returns actual bytes, `FS_WRITE` reply is `written: u32`;
 - **budget enforcement** — module must declare memory max and it must fit `budget.mem_bytes`;
   a required profile the host lacks refuses startup with a readable error; guest traps become
-  `E-TRAP`/`E-ABI` faults, never host crashes.
+  `E-TRAP`/`E-ABI` faults, never host crashes;
+- **POSIX gfx + replay** — `crates/stepcore-rt/tests/alloc_budget.rs` proves the steady-state
+  hot path allocates nothing (step cores, gfx2d frames, texture re-upload); conformance proves
+  a Spout trace replays byte-identically (`70/70` inputs, `137/137` effects) and reproduces a
+  byte-identical PNG snapshot.
 
 ## Tests and proof
 
 Real output of this working tree is stored in [docs/DEMO.txt](docs/DEMO.txt) and
 [docs/CONFORMANCE.txt](docs/CONFORMANCE.txt):
 
-- `cargo test --workspace` → **118 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 7, rt
-  semantics 12, rt gfx_sink 6, gfx renderer 16, cli 8); parser fuzz: 60,000 random/mutated
-  wasm buffers, wire+JSON fuzz: 100,000 buffers, PNG decode fuzz on truncated/random input —
-  no panics.
-- `stepcore demo` → **22/22 checks**: hello-step determinism and replay, kilo edited+ saved
+- `cargo test --workspace` → **121 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt
+  semantics 12, rt gfx_sink 6, **alloc_budget 4** with a counting global allocator, gfx
+  renderer 16, cli 8); parser fuzz: 60,000 random/mutated wasm buffers, wire+JSON fuzz:
+  100,000 buffers, PNG decode fuzz on truncated/random input — no panics.
+- `stepcore demo` → **25/25 checks**: hello-step determinism and replay, kilo edited+ saved
   file and screen, 2048 moves and screen, breakout frames + pixel assertions (background,
   bricks, paddle), PNG roundtrip, **byte-identical PNG from replay**, mandel fractal colors
-  and replay.
-- `tests/conformance.sh` → **28 passed, 0 failed** (adds `--gfx/--shot`, replay PNG equality,
-  `E-PROFILE` refusal when `--gfx` is missing).
+  and replay, **spout** (SDL 1.2 game) run + frame pixels + trace replay match.
+- `tests/conformance.sh` → **35 passed, 0 failed** (adds `--gfx/--shot`, replay PNG equality,
+  `E-PROFILE` refusal when `--gfx` is missing, spout determinism: two runs → byte-identical
+  PNG, replay MATCH, replay PNG equality).
 - `scripts/e2e_gfx_window.sh` on X11 → PASS: real window via `stepcore-window`, XTEST keys
   delivered, Escape exits with `exit=Some(0)`, `frames_presented=143–150` over ~2.5 s (~57 fps),
   640x480 window screenshot captured (`docs/shots/breakout-window.png`).
@@ -199,12 +241,16 @@ Measured numbers (full table and caveats in [docs/BUDGETS.md](docs/BUDGETS.md)):
 
 | metric | measured |
 |---|---|
-| module size | hello-step 4,132 B · breakout 7,025 B · mandel 6,101 B · 2048 32,065 B · kilo 45,885 B |
-| step time (release) | hello-step p50 12.9 µs · breakout p50 55 µs (p99 3.36 ms texture upload) · mandel p99 203 ms (texture recompute per key) |
-| guest memory peak | hello-step 1.25 MB · breakout 512 KB · mandel 576 KB · kilo/2048 192 KB |
-| host allocations per step | **40.2** hello-step · **930** breakout · **85,782** mandel — target 0 **not met yet** |
+| module size | hello-step 3,985 B · breakout 6,908 B · mandel 6,101 B · 2048 31,370 B · kilo 43,262 B · spout 40,454 B |
+| step time (release) | hello-step p50 9.1 µs · breakout p50 27.8 µs (p99 1.76 ms texture upload) · mandel p99 ~180 ms (texture recompute per key) |
+| guest memory peak | hello-step 1.25 MB · breakout 512 KB · mandel 576 KB · kilo/2048 192 KB · spout 1.0 MB (917 KB) |
+| host allocations per step | **0.000 steady** for log-only and gfx2d (`alloc_budget` tests); CLI budget `hello-step` 2.33/step (2.0 of those are `std::fs` on Windows: path → UTF-16 in the `FS_WRITE` tick path, documented exception); breakout 1.39/step total, **0.000 steady** |
+| whole-scenario host allocs | kilo **248** (was 56,365 in 0.2.0) · 2048 **732** (was 185,356) · spout **716** for 137 effects |
 | window pacing (X11 e2e) | 143 frames in ~2.5 s ≈ 57 fps at 640x480 |
-| host RSS in budget runs | 3.4–5.7 MB |
+| host RSS in budget runs | 3.4–5.7 MB (Linux; not reported on Windows) |
+
+Numbers above were re-measured for 0.3.0 on Windows 11 x86_64, release build; the 0.2.0
+Linux numbers and the full method are in [docs/BUDGETS.md](docs/BUDGETS.md).
 
 ## Honest limitations
 
@@ -216,15 +262,29 @@ This is a working slice, not the whole map. What is **not** here:
   `ENOSYS`. Nothing was silently invented (open owner decisions in map §14 stay open, see
   [docs/adr/0001-mvp-decisions.md](docs/adr/0001-mvp-decisions.md),
   [docs/adr/0002-gfx2d-and-desktop-host.md](docs/adr/0002-gfx2d-and-desktop-host.md)).
-- **gfx2d is for step cores only** — no SDL-shim for POSIX apps yet. The window host is a
-  single fixed-size window (Linux/X11 verified; Wayland path compiled via winit), no resize,
-  no gamepad, no audio; the renderer is integer pixel-art (nearest scaling, no anti-aliasing).
-  `mandel` recomputes its 160×120×64 texture in the interpreter (~200 ms per key).
+- **The SDL 1.2 shim is a video+keyboard subset** (`sdk/sdl-shim/SDL/SDL.h`): 16-bpp RGB565
+  software surfaces, `SDL_Flip/UpdateRect/FillRect/BlitSurface/MapRGB/Lock/Unlock`,
+  `SDL_PollEvent`/`SDL_GetKeyState`, `SDL_GetTicks`/`SDL_Delay`. No audio mixer, no joystick,
+  no CD/thread/GL/timer subsystem, no 8-bpp palettes, no mouse events, no `SDL_ConvertSurface`,
+  and no scaling inside SDL (the presenter stretches the 320×240 surface to the viewport).
+  Spout uses only the supported subset, unmodified.
+- **spout runs ~8–9 presented frames per second headless** (≈115 ms per frame in the
+  interpreter: 320×240 RGB565 → RGBA8 conversion + 640×480 nearest upscale + Wasm interpreter).
+  It is a correctness/determinism showcase, not yet a speed showcase; AOT/JIT and a native
+  scaling present are the fixes.
+- **The window host is a** single fixed-size window (Linux/X11 verified; Wayland path compiled
+  via winit), no resize, no gamepad, no audio; the renderer is integer pixel-art (nearest
+  scaling, no anti-aliasing). `mandel` recomputes its 160×120×64 texture in the interpreter
+  (~180–200 ms per key).
 - **`fork()` returns `ENOSYS`** in the libc-shim (map §9: the owner's fork idea is not invented here).
-- **Zero allocations per step is not achieved** (40.2/step hello-step, 930/step breakout,
-  85,782/step mandel; arena reuse and borrowed texture buffers are next).
-- **Interpreted, not AOT** — steps cost ~13 µs on this machine; the interpreter is the mandatory
-  fallback profile of map §4.1, AOT/JIT sits behind the same `Instance`/`Host` API later.
+- **Zero host allocations per step is reached only in steady state** (0.000/step after
+  warm-up for log-only and gfx2d; asserted). Not zero: the first steps that grow the pools,
+  and `std::fs` path conversion in `FS_WRITE` on Windows (a documented exception, bounded to
+  ≤3 transient allocs per write). POSIX apps allocate in the libc-shim as usual
+  (kilo 248 / 2048 732 whole-scenario allocs, down from 56k / 185k).
+- **Interpreted, not AOT** — steps cost ~9–13 µs on this machine, spout frames ~115 ms; the
+  interpreter is the mandatory fallback profile of map §4.1, AOT/JIT sits behind the same
+  `Instance`/`Host` API later.
 - **Wasm validation is structural** (sections, indices, limits, opcodes); full operand-stack type
   checking is not implemented — type/arity misuse traps at runtime. Engine safety caps: 4096
   pages (256 MiB) memory, 4096 call frames. No SIMD/threads/exceptions/GC/tail calls.
@@ -232,8 +292,11 @@ This is a working slice, not the whole map. What is **not** here:
   `ENOSYS`; signal handlers are stored but never delivered; `tcgetattr` returns zeros and
   `tcsetattr` is a no-op; `select` only reports fd 0 readable; `strtod` covers decimal+exponent
   (no hex/inf/nan); `sscanf` is a practical subset; static linking only.
-- **POSIX replay** records effect replies, not explicit script `tick` clock jumps; traces of
-  console apps that never call `sleep` replay identically (kilo and 2048 do; verified).
+- **POSIX replay** records effect replies, not explicit script `tick` clock jumps. Console
+  apps that never call `sleep` replay identically (kilo and 2048; verified). Apps that do
+  sleep (spout) replay identically too as long as the virtual clock is auto-advanced: the
+  replay driver advances sleep deadlines like the live run and answers `SC_POLL_IN` from the
+  recorded stream (spout: 70/70 inputs, 137/137 effects; verified).
 - **No CI run in GitHub Actions yet** — the workflow is in
   [tools/ci.workflow.yml](tools/ci.workflow.yml) and runs locally as the three commands
   above; pushing a workflow file needs the `workflow` token scope (see the release notes).
@@ -245,8 +308,11 @@ This is a working slice, not the whole map. What is **not** here:
   `clang --target=wasm32 -nostdlib -O2 -Wl,--no-entry -Wl,--export=step -Wl,--export=sc_in_buf -Wl,--export=sc_state_buf -Wl,--export-memory -Wl,--max-memory=<bytes> -Wl,-z,stack-size=65536`.
   Note `-Wl,--export-memory` (plain `--export=memory` fails with this wasm-ld).
 - **POSIX app**: compile upstream C against `sdk/include` (`-nostdinc -isystem $(clang -print-resource-dir)/include -isystem sdk/include`)
-  and link `sdk/libc-shim/crt0.c` + `shim.c`, exporting `_start`, `sc_args_buf`, `memory`.
-  See `tools/build-apps.sh`.
+  and link `sdk/libc-shim/crt0.c` + `shim.c` (+ `math.c`), exporting `_start`, `sc_args_buf`,
+  `memory`. See `tools/build-apps.sh`.
+- **SDL 1.2 app**: same as a POSIX app plus `-I sdk/sdl-shim sdk/sdl-shim/sdl.c`, manifest
+  `profiles: ["core","gfx2d"]`; declare `--max-memory` big enough for 2× the 16-bpp surface
+  plus a 4-byte RGBA conversion buffer (Spout: 16 MB). See `apps/spout`.
 - Add `dist/<name>.manifest.json` per [docs/ABI.md §5](docs/ABI.md) (strict JSON, unknown fields rejected).
 
 ## Repository layout
@@ -258,16 +324,18 @@ crates/stepcore-rt      runtime: process machines, GfxSink, policy, replay
 crates/stepcore-gfx     software gfx2d renderer + PNG writer/reader (zero deps)
 crates/stepcore-cli     `stepcore` binary (headless host)
 crates/stepcore-window  `stepcore-window` binary (winit + softbuffer desktop host)
-sdk/                    C headers, step-core SDK, gfx2d SDK, libc-shim + crt0
-apps/hello-step, apps/breakout, apps/mandel, apps/kilo, apps/game2048
+sdk/                    C headers, step-core SDK, gfx2d SDK, libc-shim + crt0, SDL 1.2 shim
+apps/hello-step, apps/breakout, apps/mandel, apps/kilo, apps/game2048, apps/spout
 dist/                   built .wasm + manifest.json
 scripts/e2e_gfx_window.sh   live X11 window e2e (xdotool keys + import screenshot)
 tests/conformance.sh    CLI-level conformance
-docs/                   ABI, ARCH, BUDGETS, PROVENANCE, ADR, shots, DEMO.txt
+docs/                   ABI, ARCH, BUDGETS, PROVENANCE, ADR, shots, gifs, DEMO.txt
 tools/build-apps.sh     clang -> wasm32 build
+tools/make_gif.py       PNG frame sequence -> animated GIF (zero dependencies)
 ```
 
 ## License
 
 MIT (see [LICENSE](LICENSE)). Vendored app sources keep their upstream licenses:
-kilo — BSD-2-Clause (`apps/kilo/vendor/LICENSE`), 2048 — MIT (`apps/game2048/vendor/LICENSE`).
+kilo — BSD-2-Clause (`apps/kilo/vendor/LICENSE`), 2048 — MIT (`apps/game2048/vendor/LICENSE`),
+Spout — MIT (`apps/spout/vendor/license.txt`).

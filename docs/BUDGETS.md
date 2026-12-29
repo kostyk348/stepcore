@@ -1,55 +1,79 @@
-# Budgets and measurements (0.2.0)
+# Budgets and measurements (0.3.0)
 
-Measured on 2026-12-28, Linux x86_64 (AMD Ryzen 7 7840HS), release build
-(`cargo build --release`, lto, panic=abort), clang 23 wasm32 modules.
+Release build (`cargo build --release`), C modules built by `tools/build-apps.sh`
+(wasm32, zig cc 0.17.1 = clang 22, `-Wl,--strip-debug`).
 Reproduce: `./target/release/stepcore budget dist/<app>.wasm --script <file> [--gfx] [--runs N] [--json]`
-and `./target/release/stepcore demo` (last block prints a budget summary).
+and `./target/release/stepcore demo` (prints a budget summary at the end).
 
-## Targets from the owner's map (§11) vs. this slice
+0.3.0 numbers were measured on **Windows 11 x86_64** (the workspace machine): `rss_kb` is not
+reported by the CLI on Windows and `std::fs` allocates there for path → UTF-16 conversion (see
+notes). The 0.2.0 baseline measured on Linux (AMD Ryzen 7 7840HS) is kept below for comparison.
 
-| metric | map target | measured | verdict |
+## Targets from the owner's map (§11) vs. this slice (0.3.0)
+
+| metric | map target | measured (0.3.0) | verdict |
 |---|---|---|---|
-| host allocations per step (hot path) | 0 after warm-up | **40.2/step** (hello-step), **930.6/step** (breakout, 3 runs), **85,782/step** (mandel, texture uploads) | **not met** — see below |
-| step time p50 / p99 | recorded per scene | hello-step 12.9 / 28.2 µs; breakout 55.4 / 3358 µs (texture upload spikes); mandel 55.9 µs / 202.8 ms (recompute on key) | recorded; mandel recompute is visibly slow (interpreter) |
-| module size | utilities ≤ 2 MB | hello-step 4.1 KB · breakout 7.0 KB · mandel 6.1 KB · 2048 32.1 KB · kilo 44.8 KB | met |
-| guest memory peak | Vita ≤ 128 MB (no Vita host yet) | 192 KB – 1.25 MB per app (3–20 pages) | recorded; enforced via manifest budget + declared memory max |
-| host RSS | recorded per host | 3.4–5.7 MB in budget runs | recorded |
-| window frame pacing | 60 Hz target | **143–150 frames presented over ~2.5 s (~57 fps)** — X11 e2e (`scripts/e2e_gfx_window.sh`) | measured |
-| cold start | ≤ 1 s on Vita | headless: ~2–5 ms; window host: window + first frame within the 0.2 s poll window of the e2e | recorded; no Vita host |
+| host allocations per step (hot path) | 0 after warm-up | **0.000/step steady** for step cores (log-only) and gfx2d (breakout, mandel texture re-upload) — asserted by `crates/stepcore-rt/tests/alloc_budget.rs`; CLI `budget` shows 0.83–1.0/step for `hello-step` tick scripts because `hello-step` writes `hello.log` (`FS_WRITE` → `std::fs` path conversion on Windows, bounded ≤3 allocs/write) | **met for the hot path**; documented OS-call exception |
+| step time p50 / p99 | recorded per scene | hello-step 9.0 / 12.9 µs; breakout 27.8 µs / 1.76 ms (texture upload spike); mandel 26.9 µs / 83 ms (160×120 texture recompute on key) | recorded; mandel recompute still interpreter-bound |
+| module size | utilities ≤ 2 MB | hello-step 3,985 B · breakout 6,908 B · mandel 5,911 B · 2048 31,370 B · kilo 43,262 B · spout 40,454 B | met |
+| guest memory peak | Vita ≤ 128 MB (no Vita host yet) | 192 KB – 1.25 MB per app (3–20 pages); spout 917 KB | recorded; enforced via manifest budget + declared memory max |
+| host RSS | recorded per host | 3.4–5.7 MB in 0.2.0 Linux budget runs; not reported on Windows | recorded (Linux) |
+| window frame pacing | 60 Hz target | **143–150 frames presented over ~2.5 s (~57 fps)** — X11 e2e (`scripts/e2e_gfx_window.sh`, 0.2.0) | measured |
+| cold start | ≤ 1 s on Vita | headless: a few ms; spout starts playing within the first pump | recorded; no Vita host |
 | idle energy | zero-idle, no busy-waiting | headless blocks on the script; window host sleeps until the next 16 ms tick (`ControlFlow::WaitUntil`) | met by design |
 
-## Per-app numbers (`stepcore budget`)
+## Per-app numbers (`stepcore budget`, 0.3.0, Windows 11 x86_64)
+
+| app | personality | effects | wall | host allocs | steady allocs/step | guest mem peak | module | notes |
+|---|---|---|---|---|---|---|---|---|
+| hello-step (3 runs) | step | 36 | 4.2 ms | 63 (2.33/step) | 0.83 (15 over 18) | 1,310,720 B | 3,985 B | p50 9.1 µs, p99 14.6 µs; ticks emit `FS_WRITE` |
+| breakout `--gfx` (3 runs) | step+gfx2d | 30 | 12.9 ms | 54 (1.39/step) | **0.000** (0 over 24) | 524,288 B | 6,908 B | p50 27.8 µs, p99 1.76 ms (texture uploads) |
+| mandel `--gfx` (1 run) | step+gfx2d | 9 | 242 ms | 14 (1.56/step) | 0.33 (2 over 6) | 589,824 B | 5,911 B | p50 26.9 µs, p99 83.1 ms (texture recompute) |
+| kilo (1 run) | posix | 36 | 10.8 ms | **248** (was 56,365) | — | 196,608 B | 43,262 B | no steps (POSIX) |
+| 2048 (1 run) | posix | 144 | 25.1 ms | **732** (was 185,356) | — | 196,608 B | 31,370 B | no steps (POSIX) |
+| spout `--gfx` (1 run: enter, thrust, eof) | posix+gfx2d | 137 | 7.47 s | **716** | — | 917,504 B | 40,454 B | 65 presented frames, ~115 ms/frame in the interpreter |
+
+Notes:
+
+- **What changed since 0.2.0.** The step hot path was reworked so it does not allocate in steady
+  state: borrowed `FrameRef`/`CmdRef`/`FrameView` decoders, `TraceLog` as a byte arena + index
+  records, `PayloadPool` recycle for effect payloads and input frames, `LogBuf` arena for logs,
+  `Policy::resolve` without `canonicalize` (reusable scratch, component-wise symlink check),
+  interpreter `call_into`/`resume_into` with flat label/local stacks and no per-call `Vec`s,
+  renderer `draw_packet` on borrowed payloads with a `last_presented` frame kept for the next
+  present (no clone per frame).
+- **`host allocs steady`** is the CLI's own window: every allocation after the third step of a
+  run. It includes the script driver, so it is an upper bound. The strict number is the test
+  suite `alloc_budget.rs` (counting global allocator around a loop of steps): 0 allocations for
+  log-only hello-step, for breakout frames through the real integer renderer (`RealGfx`), and
+  for mandel-style texture re-upload; `tick + FS_WRITE` is bounded to ≤3 transient allocs per
+  write (observed 2 on Windows: path → UTF-16 inside `std::fs::symlink_metadata`/`File::open`).
+- **POSIX apps allocate in the libc-shim as usual** (fd table, stdio buffers, malloc'd surfaces).
+  kilo/2048 whole-scenario allocations dropped from 56k/185k to 248/732 because every effect
+  reply and every gfx frame no longer goes through an owned `Vec<Frame>`/renderer clone.
+- **spout** converts 320×240 RGB565 → RGBA8 and presents a 640×480 nearest-upscaled sprite per
+  `SDL_Flip` through the interpreter: ~115 ms per presented frame headless (≈8–9 fps). It is a
+  determinism/correctness showcase; AOT/JIT and a scaling present are the speed work.
+- Interpreter-class speed (no AOT/JIT in 0.3.0).
+
+## 0.2.0 baseline (Linux x86_64, AMD Ryzen 7 7840HS) — before the zero-alloc work
 
 | app | personality | effects | wall | host allocs | guest mem peak | module | notes |
 |---|---|---|---|---|---|---|---|
 | hello-step (5 runs) | step | 60 (12/run) | 6.19 ms | 1810 (40.2/step) | 1,310,720 B | 4,132 B | step p50 12.9 µs |
-| breakout `--gfx` (3 runs) | step+gfx2d | 27 | 35.8 ms | 33,501 (930.6/step) | 524,288 B | 7,025 B | p50 55 µs, p99 3.36 ms (texture uploads) |
-| mandel `--gfx` (3 runs) | step+gfx2d | 27 | 1655 ms | 2,316,123 (85,782/step) | 589,824 B | 6,101 B | p99 202.8 ms per texture recompute ×3 runs |
+| breakout `--gfx` (3 runs) | step+gfx2d | 27 | 35.8 ms | 33,501 (930.6/step) | 524,288 B | 7,025 B | p50 55 µs, p99 3.36 ms |
+| mandel `--gfx` (3 runs) | step+gfx2d | 27 | 1655 ms | 2,316,123 (85,782/step) | 589,824 B | 6,101 B | p99 202.8 ms per recompute ×3 runs |
 | kilo (1 run) | posix | 36 | 17.3 ms | 56,365 | 196,608 B | 45,885 B | no steps (POSIX) |
 | 2048 (1 run) | posix | 144 | 52.5 ms | 185,356 | 196,608 B | 32,065 B | no steps (POSIX) |
-
-Notes:
-
-- `host allocs` counts every Rust allocation made in the host process during the scenario
-  (counting `#[global_allocator]` in the CLI): interpreter, frame decode, texture payload
-  copies (76.8 KB per mandel upload), renderer command vectors, trace records.
-- **Zero allocations per step is still not met.** Step-core 40.2/step is the same
-  straightforward pipeline as 0.1.0; gfx numbers are dominated by per-upload texture
-  payload copies and the renderer's command vectors. Arena reuse and borrowed buffers are
-  the next budget work — not claimed as done.
-- mandel: the 160×120×64-iteration recompute runs inside the interpreter (≈200 ms per key
-  press in release); pan/zoom answers are therefore not interactive yet. Breakout's p50 is
-  55 µs/step with one 3.4 ms spike per texture upload.
-- Interpreter-class speed (no AOT/JIT in 0.2.0), unchanged.
 
 ## Corpus sizes (what proves the slice)
 
 | check | result |
 |---|---|
-| `cargo test --workspace` | **118 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 7, rt semantics 12, rt gfx_sink 6, gfx renderer 16, cli 8) |
-| `stepcore demo` | **22/22 checks** (adds breakout/mandel frames, pixel assertions, PNG roundtrip, byte-identical PNG from replay) |
-| `tests/conformance.sh` | **28 passed, 0 failed** (adds `--gfx/--shot` CLI, replay PNG equality, E-PROFILE refusal without `--gfx`) |
-| `scripts/e2e_gfx_window.sh` (X11 live window) | PASS: XTEST keys reach `stepcore-window`, Escape exits 0, `frames_presented=143–150`, 640x480 window screenshot captured |
+| `cargo test --workspace` | **121 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt semantics 12, rt gfx_sink 6, alloc_budget 4, gfx renderer 16, cli 8) |
+| `stepcore demo` | **25/25 checks** (adds spout: SDL 1.2 game run, pixel assertions, trace replay match) |
+| `tests/conformance.sh` | **35 passed, 0 failed** (adds spout: exit/frames/PNG, two-run determinism, replay MATCH, replay PNG equality) |
+| `scripts/e2e_gfx_window.sh` (X11 live window) | PASS (0.2.0): XTEST keys reach `stepcore-window`, Escape exits 0, `frames_presented=143–150`, 640x480 window screenshot captured |
 | parser fuzz (`stepcore-wasm` tests) | 60,000 random/mutated wasm buffers, 0 panics |
 | wire/JSON fuzz (`stepcore-abi` tests) | 100,000 random buffers, 0 panics |
 | PNG decode tests (`stepcore-gfx` tests) | truncated/random input returns Err, no panics |

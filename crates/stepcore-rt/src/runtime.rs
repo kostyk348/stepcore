@@ -5,15 +5,13 @@ use std::collections::VecDeque;
 use std::path::PathBuf;
 
 use stepcore_abi::{
-    self as abi, effect, input, profile, Frame, Manifest, Personality, TraceLog, TraceRecord,
+    self as abi, effect, input, profile, Frame, FrameRef, Manifest, Personality, TraceLog,
     ABI_MAJOR, ABI_MINOR, POSIX_ARGS_CAP, STEP_EFF_CAP, STEP_IN_CAP, STEP_STATE_CAP,
 };
-use stepcore_wasm::{CallOutcome, HostAction, Instance, Module, Trap, Val};
+use stepcore_wasm::{CallOutcome, CallStatus, HostAction, Instance, Module, Trap, Val};
 
 use crate::gfx::GfxSink;
-use crate::host::{
-    errno, read_mem, sc, write_mem, HostConfig, HostState, PendingSys, ResumeAction,
-};
+use crate::host::{errno, sc, write_mem, HostConfig, HostState, PendingSys, ResumeAction};
 use crate::policy::Policy;
 
 #[derive(Debug)]
@@ -90,6 +88,34 @@ pub struct Posix {
     pub yielded: bool,
 }
 
+/// Reusable scratch buffers for the step-core hot path. Sized once at runtime
+/// construction (warm-up); while a buffer fits its payload it is reused as-is,
+/// so a step performs no heap allocation. Overflowing a buffer grows it and the
+/// growth is amortized over the run.
+pub struct Scratch {
+    /// Encoded input frame bytes delivered to `sc_in_buf`.
+    pub in_frame: Vec<u8>,
+    /// Effects stream bytes read back from guest memory.
+    pub eff: Vec<u8>,
+    /// Spare state buffer (swapped with `StepCore::state` each step).
+    pub state: Vec<u8>,
+    /// Results of `Instance::call_into` (`step` returns one i32).
+    pub ret: Vec<Val>,
+}
+
+/// Warm-up capacities of the step hot path (see `Scratch` and `HostState`).
+pub const WARM_IN_FRAME: usize = 1024;
+/// Covers one max-size app texture upload (mandel 160x120 RGBA8 = 76.8 KB).
+pub const WARM_EFF_STREAM: usize = 96 * 1024;
+pub const WARM_STATE: usize = 1024;
+pub const WARM_INPUT_QUEUE: usize = 64;
+pub const WARM_OUTBOX: usize = 32;
+
+/// Cap on virtual-clock jumps per pump() call: a program that sleeps in a loop
+/// (a game frame timer) must not spin the host forever inside a single pump;
+/// the caller regains control after this many auto-advances.
+pub const MAX_POSIX_AUTO_JUMPS: usize = 32;
+
 pub struct Runtime {
     pub manifest: Manifest,
     pub host: HostState,
@@ -108,6 +134,8 @@ pub struct Runtime {
     pub replay_inputs: Option<VecDeque<Frame>>,
     /// gfx2d sink (None = profile not offered by this host).
     pub gfx: Option<Box<dyn GfxSink>>,
+    /// Reusable hot-path buffers (see `Scratch`).
+    pub scratch: Scratch,
 }
 
 impl Runtime {
@@ -193,16 +221,22 @@ impl Runtime {
             inst,
             step,
             posix,
-            input_queue: VecDeque::new(),
-            outbox: VecDeque::new(),
+            input_queue: VecDeque::with_capacity(WARM_INPUT_QUEUE),
+            outbox: VecDeque::with_capacity(WARM_OUTBOX),
             exit_code: None,
             fault: None,
             booted: false,
             steps: 0,
-            step_times_ns: Vec::new(),
+            step_times_ns: Vec::with_capacity(1024),
             max_ops: opts.max_ops,
             replay_inputs: None,
             gfx: None,
+            scratch: Scratch {
+                in_frame: Vec::with_capacity(WARM_IN_FRAME),
+                eff: Vec::with_capacity(WARM_EFF_STREAM),
+                state: Vec::with_capacity(WARM_STATE),
+                ret: Vec::with_capacity(4),
+            },
         })
     }
 
@@ -212,41 +246,44 @@ impl Runtime {
         self.input_queue.push_back(frame);
     }
 
+    /// Queue an input frame whose payload is copied into a recycled buffer (no
+    /// allocation while the payload pool has a spare buffer).
+    pub fn push_frame(&mut self, kind: u16, req_id: u64, payload: &[u8]) {
+        let p = self.host.pool.take(payload);
+        self.input_queue.push_back(Frame::new(kind, req_id, p));
+    }
+
     /// Advance the virtual clock by `dt_ms`. For step cores this also queues
     /// an IN_TICK frame carrying the new time.
     pub fn advance_tick(&mut self, dt_ms: u32) {
         self.host.clock_ms = self.host.clock_ms.saturating_add(dt_ms as u64);
         if self.manifest.personality == Personality::Step {
-            self.push_input(Frame::new(
-                input::TICK,
-                0,
-                abi::payload_tick(dt_ms, self.host.clock_ms),
-            ));
+            let mut p = [0u8; 12];
+            p[0..4].copy_from_slice(&dt_ms.to_le_bytes());
+            p[4..12].copy_from_slice(&self.host.clock_ms.to_le_bytes());
+            self.push_frame(input::TICK, 0, &p);
         }
     }
 
     pub fn push_key(&mut self, code: u32, mods: u32) {
-        self.push_input(Frame::new(input::KEY, 0, abi::payload_key(code, mods)));
+        let mut p = [0u8; 8];
+        p[0..4].copy_from_slice(&code.to_le_bytes());
+        p[4..8].copy_from_slice(&mods.to_le_bytes());
+        self.push_frame(input::KEY, 0, &p);
     }
 
     pub fn push_text(&mut self, text: &str) {
-        self.push_input(Frame::new(input::TEXT, 0, text.as_bytes().to_vec()));
+        self.push_frame(input::TEXT, 0, text.as_bytes());
     }
 
     pub fn push_budget_pressure(&mut self, level: u8) {
-        self.push_input(Frame::new(
-            input::BUDGET_PRESSURE,
-            0,
-            abi::payload_budget_pressure(level, 0),
-        ));
+        let mut p = [0u8; 9];
+        p[0] = level;
+        self.push_frame(input::BUDGET_PRESSURE, 0, &p);
     }
 
     pub fn push_lifecycle(&mut self, event: u32) {
-        self.push_input(Frame::new(
-            input::LIFECYCLE,
-            0,
-            abi::payload_lifecycle(event),
-        ));
+        self.push_frame(input::LIFECYCLE, 0, &event.to_le_bytes());
     }
 
     /// Boot handshake: step cores receive IN_BOOT; POSIX modules start on
@@ -271,14 +308,13 @@ impl Runtime {
             return;
         }
         self.booted = true;
-        let payload = abi::payload_boot(
-            ABI_MAJOR,
-            ABI_MINOR,
-            self.offered_profiles(),
-            self.manifest.budget_mem_bytes,
-            self.manifest.budget_step_us,
-        );
-        self.push_input(Frame::new(input::BOOT, 0, payload));
+        let mut p = [0u8; 24];
+        p[0..2].copy_from_slice(&ABI_MAJOR.to_le_bytes());
+        p[2..4].copy_from_slice(&ABI_MINOR.to_le_bytes());
+        p[4..12].copy_from_slice(&self.offered_profiles().to_le_bytes());
+        p[12..20].copy_from_slice(&self.manifest.budget_mem_bytes.to_le_bytes());
+        p[20..24].copy_from_slice(&self.manifest.budget_step_us.to_le_bytes());
+        self.push_frame(input::BOOT, 0, &p);
     }
 
     pub fn feed_stdin(&mut self, bytes: &[u8]) {
@@ -375,8 +411,8 @@ impl Runtime {
                 }
             });
             for req in timed_out {
-                self.input_queue
-                    .push_back(HostState::reply_err(req, abi::io_err::TIMEOUT));
+                let r = self.host.pooled_reply_err(req, abi::io_err::TIMEOUT);
+                self.input_queue.push_back(r);
                 progress = true;
             }
 
@@ -397,24 +433,28 @@ impl Runtime {
         }
     }
 
+    /// Deliver one input frame to the step core. Allocation-free in steady
+    /// state: the frame is encoded into `scratch.in_frame`, the state is read
+    /// into a swapped scratch buffer, the effects stream is validated and
+    /// handled in place (borrowed views), and the trace copies bytes into its
+    /// arena.
     fn deliver_step(&mut self, frame: Frame) {
-        let in_bytes = frame.encode();
-        if in_bytes.len() > STEP_IN_CAP {
+        // 1. Encode the input frame; recycle the consumed payload buffer.
+        self.scratch.in_frame.clear();
+        frame.encode_into(&mut self.scratch.in_frame);
+        self.host.recycle(frame);
+        let in_len = self.scratch.in_frame.len();
+        if in_len > STEP_IN_CAP {
             self.set_fault(format!(
                 "E-ABI: input frame {} bytes exceeds IN_CAP {}",
-                in_bytes.len(),
-                STEP_IN_CAP
+                in_len, STEP_IN_CAP
             ));
             return;
         }
-        self.host.record_input(&frame);
-        let (in_buf, state_buf) = match &self.step {
-            Some(s) => (s.in_buf, s.state_buf),
+        self.host.trace.push_input_bytes(&self.scratch.in_frame);
+        let (in_buf, state_buf, state_len) = match &self.step {
+            Some(s) => (s.in_buf, s.state_buf, s.state.len()),
             None => return,
-        };
-        let state_len = match &self.step {
-            Some(s) => s.state.len(),
-            None => 0,
         };
         if state_len > STEP_STATE_CAP {
             self.set_fault("E-ABI: state exceeds STATE_CAP");
@@ -422,7 +462,7 @@ impl Runtime {
         }
         {
             let mem = self.inst.memory_mut();
-            if let Err(t) = write_mem(mem, in_buf as usize, &in_bytes) {
+            if let Err(t) = write_mem(mem, in_buf as usize, &self.scratch.in_frame) {
                 self.set_fault(format!("E-ABI: in_buf write: {}", t));
                 return;
             }
@@ -434,30 +474,31 @@ impl Runtime {
             }
         }
         let t0 = std::time::Instant::now();
-        let res = self.inst.call(
+        let res = self.inst.call_into(
             "step",
-            &[Val::I32(in_bytes.len() as i32), Val::I32(state_len as i32)],
+            &[Val::I32(in_len as i32), Val::I32(state_len as i32)],
             &mut self.host,
             self.max_ops,
+            &mut self.scratch.ret,
         );
         let dt = t0.elapsed().as_nanos() as u64;
         self.step_times_ns.push(dt);
         self.steps += 1;
 
         let ptr = match res {
-            Ok(CallOutcome::Returned(vals)) => match vals.first().and_then(|v| v.as_i32()) {
+            Ok(CallStatus::Returned) => match self.scratch.ret.first().and_then(|v| v.as_i32()) {
                 Some(p) => p as u32,
                 None => {
                     self.set_fault("E-ABI: step must return an i32 result pointer");
                     return;
                 }
             },
-            Ok(CallOutcome::Yielded) => {
+            Ok(CallStatus::Yielded) => {
                 // step cores are not expected to exceed the op budget; treat as fault
                 self.set_fault("E-BUDGET: step exceeded op budget without returning");
                 return;
             }
-            Ok(CallOutcome::Suspended) => {
+            Ok(CallStatus::Suspended) => {
                 self.set_fault("E-ABI: step core attempted to suspend (step cores must be pure)");
                 return;
             }
@@ -467,12 +508,23 @@ impl Runtime {
             }
         };
 
-        let rec = match read_mem(self.inst.memory(), ptr, 16) {
-            Ok(r) => r,
-            Err(t) => {
-                self.set_fault(format!("E-ABI: result record: {}", t));
+        // 2. Result record (16 bytes) read in place.
+        let rec: [u8; 16] = {
+            let mem = self.inst.memory();
+            let start = ptr as usize;
+            let end = start + 16;
+            if end > mem.len() {
+                self.set_fault(format!(
+                    "E-ABI: result record: guest memory OOB read: [{}, {}), memory {} bytes",
+                    start,
+                    end,
+                    mem.len()
+                ));
                 return;
             }
+            let mut r = [0u8; 16];
+            r.copy_from_slice(&mem[start..end]);
+            r
         };
         let new_state_len = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]) as usize;
         let eff_ptr = u32::from_le_bytes([rec[4], rec[5], rec[6], rec[7]]);
@@ -491,150 +543,175 @@ impl Runtime {
             ));
             return;
         }
-        let new_state = match read_mem(self.inst.memory(), state_buf, new_state_len as u32) {
-            Ok(b) => b,
-            Err(t) => {
-                self.set_fault(format!("E-ABI: state read: {}", t));
+
+        // 3. New state -> spare scratch buffer, effects bytes -> scratch buffer.
+        let mut new_state = std::mem::take(&mut self.scratch.state);
+        new_state.clear();
+        {
+            let mem = self.inst.memory();
+            let start = state_buf as usize;
+            let end = start + new_state_len;
+            if end > mem.len() {
+                self.set_fault(format!(
+                    "E-ABI: state read: guest memory OOB read: [{}, {}), memory {} bytes",
+                    start,
+                    end,
+                    mem.len()
+                ));
+                self.scratch.state = new_state;
                 return;
             }
-        };
-        let eff_bytes = match read_mem(self.inst.memory(), eff_ptr, eff_len) {
-            Ok(b) => b,
-            Err(t) => {
-                self.set_fault(format!("E-ABI: effects read: {}", t));
+            new_state.extend_from_slice(&mem[start..end]);
+        }
+        let mut eff = std::mem::take(&mut self.scratch.eff);
+        eff.clear();
+        {
+            let mem = self.inst.memory();
+            let start = eff_ptr as usize;
+            let end = start + eff_len as usize;
+            if end > mem.len() {
+                self.set_fault(format!(
+                    "E-ABI: effects read: guest memory OOB read: [{}, {}), memory {} bytes",
+                    start,
+                    end,
+                    mem.len()
+                ));
+                self.scratch.state = new_state;
+                self.scratch.eff = eff;
                 return;
             }
-        };
-        let effects = match abi::decode_effects(&eff_bytes) {
-            Ok(e) => e,
+            eff.extend_from_slice(&mem[start..end]);
+        }
+
+        // 4. Validate the whole effects stream before acting on it.
+        let count = match validate_effects_stream(&eff) {
+            Ok(n) => n,
             Err(e) => {
                 self.set_fault(format!("E-ABI: effects_stream decode: {}", e));
+                self.scratch.state = new_state;
+                self.scratch.eff = eff;
                 return;
             }
         };
+
+        // 5. Adopt the new state (swap, no copy) and record the stream.
         if let Some(s) = &mut self.step {
-            s.state = new_state;
+            let old = std::mem::replace(&mut s.state, new_state);
+            self.scratch.state = old;
+        } else {
+            self.scratch.state = new_state;
         }
-        self.host.effects_count += effects.len() as u64;
-        self.host.trace.push_effects(&effects);
+        self.host.effects_count += count as u64;
+        self.host.trace.push_effects_bytes(&eff);
         if self.host.cfg.replay {
-            self.host.replay_generated.extend(effects.iter().cloned());
+            if let Ok(frames) = abi::decode_effects(&eff) {
+                self.host.replay_generated.extend(frames);
+            }
         }
-        self.handle_step_effects(effects);
+
+        // 6. Handle effects in place, one borrowed frame at a time.
+        if let Ok(mut view) = abi::EffectsView::new(&eff) {
+            loop {
+                match view.next() {
+                    Ok(Some(fr)) => {
+                        self.handle_step_effect(fr);
+                        if self.fault.is_some() || self.exit_code.is_some() {
+                            break;
+                        }
+                    }
+                    Ok(None) => break,
+                    Err(e) => {
+                        self.set_fault(format!("E-ABI: effects_stream decode: {}", e));
+                        break;
+                    }
+                }
+            }
+        }
+        self.scratch.eff = eff;
     }
 
-    fn handle_step_effects(&mut self, effects: Vec<Frame>) {
-        for f in effects {
-            match f.kind {
-                effect::LOG => match abi::parse_log(&f.payload) {
-                    Ok((lvl, msg)) => self.host.logs.push((lvl, msg)),
-                    Err(e) => {
-                        self.set_fault(format!("E-ABI: bad LOG payload: {}", e));
-                        return;
+    /// Handle one validated effect frame (borrowed from the effects stream).
+    fn handle_step_effect(&mut self, f: FrameRef<'_>) {
+        match f.kind {
+            effect::LOG => match abi::parse_log_ref(f.payload) {
+                Ok((lvl, msg)) => self.host.logs.push(lvl, msg),
+                Err(e) => self.set_fault(format!("E-ABI: bad LOG payload: {}", e)),
+            },
+            effect::EXIT => match abi::parse_exit(f.payload) {
+                Ok(code) => self.exit_code = Some(code),
+                Err(e) => self.set_fault(format!("E-ABI: bad EXIT payload: {}", e)),
+            },
+            effect::STREAM_OUT => match abi::parse_stream_out_ref(f.payload) {
+                Ok((fd, data)) => {
+                    if fd == 2 {
+                        self.host.stderr.extend_from_slice(data);
+                    } else {
+                        self.host.stdout.extend_from_slice(data);
                     }
-                },
-                effect::EXIT => match abi::parse_exit(&f.payload) {
-                    Ok(code) => {
-                        self.exit_code = Some(code);
-                        return;
-                    }
-                    Err(e) => {
-                        self.set_fault(format!("E-ABI: bad EXIT payload: {}", e));
-                        return;
-                    }
-                },
-                effect::STREAM_OUT => match abi::parse_stream_out(&f.payload) {
-                    Ok((fd, data)) => {
-                        if fd == 2 {
-                            self.host.stderr.extend_from_slice(&data);
-                        } else {
-                            self.host.stdout.extend_from_slice(&data);
-                        }
-                    }
-                    Err(e) => {
-                        self.set_fault(format!("E-ABI: bad STREAM_OUT payload: {}", e));
-                        return;
-                    }
-                },
-                effect::CANCEL => {
-                    let target = match abi::parse_cancel(&f.payload) {
-                        Ok(t) => t,
-                        Err(e) => {
-                            self.set_fault(format!("E-ABI: bad CANCEL payload: {}", e));
-                            return;
-                        }
-                    };
-                    self.cancel_effect(target);
                 }
-                effect::GFX_FRAME => {
-                    let cmds = match abi::gfx::decode_gfx_frame(&f.payload) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            self.set_fault(format!("E-ABI: bad GFX_FRAME payload: {}", e));
-                            return;
-                        }
-                    };
-                    if let Some(sink) = self.gfx.as_mut() {
-                        if let Err(e) = sink.draw_frame(&cmds, self.host.clock_ms) {
-                            self.set_fault(format!("E-GFX: {}", e));
-                            return;
-                        }
-                    }
-                    // Without a sink (optional gfx2d) the frame is ignored: degraded mode.
+                Err(e) => self.set_fault(format!("E-ABI: bad STREAM_OUT payload: {}", e)),
+            },
+            effect::CANCEL => match abi::parse_cancel(f.payload) {
+                Ok(target) => self.cancel_effect(target),
+                Err(e) => self.set_fault(format!("E-ABI: bad CANCEL payload: {}", e)),
+            },
+            effect::GFX_FRAME => {
+                // Strict validation regardless of whether a sink is attached.
+                if let Err(e) = validate_gfx_payload(f.payload) {
+                    self.set_fault(format!("E-ABI: bad GFX_FRAME payload: {}", e));
+                    return;
                 }
-                effect::GFX_DESTROY_TEXTURE => {
-                    let handle = match abi::gfx::parse_gfx_destroy_texture(&f.payload) {
-                        Ok(h) => h,
-                        Err(e) => {
-                            self.set_fault(format!(
-                                "E-ABI: bad GFX_DESTROY_TEXTURE payload: {}",
-                                e
-                            ));
-                            return;
-                        }
-                    };
+                if let Some(sink) = self.gfx.as_mut() {
+                    if let Err(e) = sink.draw_packet(f.payload, self.host.clock_ms) {
+                        self.set_fault(format!("E-GFX: {}", e));
+                    }
+                }
+                // Without a sink (optional gfx2d) the frame is ignored: degraded mode.
+            }
+            effect::GFX_DESTROY_TEXTURE => match abi::gfx::parse_gfx_destroy_texture(f.payload) {
+                Ok(handle) => {
                     if let Some(sink) = self.gfx.as_mut() {
                         sink.destroy_texture(handle);
                     }
                 }
-                effect::GFX_CREATE_TEXTURE => {
-                    if let Err(e) = abi::gfx::parse_gfx_create_texture(&f.payload) {
-                        self.set_fault(format!("E-ABI: bad GFX_CREATE_TEXTURE payload: {}", e));
-                        return;
-                    }
-                    self.enqueue_async(f);
+                Err(e) => self.set_fault(format!("E-ABI: bad GFX_DESTROY_TEXTURE payload: {}", e)),
+            },
+            effect::GFX_CREATE_TEXTURE => {
+                if let Err(e) = abi::gfx::parse_gfx_create_texture(f.payload) {
+                    self.set_fault(format!("E-ABI: bad GFX_CREATE_TEXTURE payload: {}", e));
+                    return;
                 }
-                effect::GFX_SIZE
-                | effect::FS_READ
-                | effect::FS_WRITE
-                | effect::FS_STAT
-                | effect::FS_TRUNCATE
-                | effect::FS_LIST
-                | effect::NET_CONNECT
-                | effect::NET_SEND
-                | effect::NET_RECV
-                | effect::SPAWN
-                | effect::STREAM_IN
-                | effect::TTY_SIZE
-                | effect::AUDIO_WRITE => {
-                    self.enqueue_async(f);
-                }
-                other => {
-                    // Unknown kind: answer UNSUPPORTED if asynchronous, else ignore.
-                    if f.req_id != 0 {
-                        self.input_queue
-                            .push_back(HostState::reply_err(f.req_id, abi::io_err::UNSUPPORTED));
-                    } else {
-                        let _ = other;
-                    }
+                self.enqueue_async_ref(f);
+            }
+            effect::GFX_SIZE
+            | effect::FS_READ
+            | effect::FS_WRITE
+            | effect::FS_STAT
+            | effect::FS_TRUNCATE
+            | effect::FS_LIST
+            | effect::NET_CONNECT
+            | effect::NET_SEND
+            | effect::NET_RECV
+            | effect::SPAWN
+            | effect::STREAM_IN
+            | effect::TTY_SIZE
+            | effect::AUDIO_WRITE => self.enqueue_async_ref(f),
+            _ => {
+                // Unknown kind: answer UNSUPPORTED if asynchronous, else ignore.
+                if f.req_id != 0 {
+                    let r = self
+                        .host
+                        .pooled_reply_err(f.req_id, abi::io_err::UNSUPPORTED);
+                    self.input_queue.push_back(r);
                 }
             }
         }
     }
 
-    /// Queue an asynchronous effect (outbox + backpressure), or in replay mode
-    /// only apply the gfx resource effects to an attached sink (for snapshots).
-    fn enqueue_async(&mut self, f: Frame) {
+    /// Queue an asynchronous effect (outbox + backpressure); the payload is
+    /// copied into a recycled buffer. In replay mode only gfx resource effects
+    /// are applied to an attached sink (for snapshots).
+    fn enqueue_async_ref(&mut self, f: FrameRef<'_>) {
         if is_async_kind(f.kind) && f.req_id == 0 {
             self.set_fault(format!(
                 "E-ABI: async effect kind {} with req_id = 0",
@@ -645,8 +722,7 @@ impl Runtime {
         if self.host.cfg.replay {
             if f.kind == effect::GFX_CREATE_TEXTURE {
                 if let Some(sink) = self.gfx.as_mut() {
-                    if let Ok((h, w, hh, fmt, px)) = abi::gfx::parse_gfx_create_texture(&f.payload)
-                    {
+                    if let Ok((h, w, hh, fmt, px)) = abi::gfx::parse_gfx_create_texture(f.payload) {
                         if fmt == abi::gfx::FMT_RGBA8
                             && h != 0
                             && w > 0
@@ -662,16 +738,24 @@ impl Runtime {
             return;
         }
         if self.outbox.len() >= self.host.cfg.max_inflight {
-            self.input_queue
-                .push_back(HostState::reply_err(f.req_id, abi::io_err::BACKPRESSURE));
+            let r = self
+                .host
+                .pooled_reply_err(f.req_id, abi::io_err::BACKPRESSURE);
+            self.input_queue.push_back(r);
             return;
         }
         let deadline = self
             .host
             .clock_ms
             .saturating_add(self.host.cfg.effect_timeout_ms);
+        let payload = self.host.pool.take(f.payload);
         self.outbox.push_back(OutboxEntry {
-            frame: f,
+            frame: Frame {
+                kind: f.kind,
+                flags: f.flags,
+                req_id: f.req_id,
+                payload,
+            },
             deadline_ms: deadline,
         });
         if self.host.cfg.auto_reply {
@@ -680,12 +764,21 @@ impl Runtime {
     }
 
     fn cancel_effect(&mut self, target: u64) {
-        self.outbox.retain(|e| e.frame.req_id != target);
+        let mut i = 0;
+        while i < self.outbox.len() {
+            if self.outbox[i].frame.req_id == target {
+                if let Some(e) = self.outbox.remove(i) {
+                    self.host.recycle(e.frame);
+                }
+            } else {
+                i += 1;
+            }
+        }
         // Always answer: an effect cancelled while queued is answered once
         // here; a cancel for an unknown/already answered effect still gets a
         // CANCELLED reply (never silent, ABI §3).
-        self.input_queue
-            .push_back(HostState::reply_err(target, abi::io_err::CANCELLED));
+        let r = self.host.pooled_reply_err(target, abi::io_err::CANCELLED);
+        self.input_queue.push_back(r);
     }
 
     /// Answer deferred asynchronous effects that the host can now complete.
@@ -694,133 +787,169 @@ impl Runtime {
         let mut answered = false;
         let mut i = 0;
         while i < self.outbox.len() {
-            let frame = self.outbox[i].frame.clone();
-            let reply = match frame.kind {
-                effect::FS_READ => match abi::parse_fs_read(&frame.payload) {
-                    Ok((path, off, len)) => {
-                        Some(self.host.fs_read_reply(&path, off, len, frame.req_id))
-                    }
-                    Err(e) => Some(self.fault_reply(frame.req_id, e.to_string())),
-                },
-                effect::FS_WRITE => match abi::parse_fs_write(&frame.payload) {
-                    Ok((path, off, data)) => {
-                        let r = self.host.fs_write_reply(&path, off, &data, frame.req_id);
-                        let n = u32::from_le_bytes([
-                            r.payload[0],
-                            r.payload.get(1).copied().unwrap_or(0),
-                            r.payload.get(2).copied().unwrap_or(0),
-                            r.payload.get(3).copied().unwrap_or(0),
-                        ]);
-                        self.host.audit.push(format!(
-                            "fs_write path={} offset={} bytes={} req={}",
-                            path, off, n, frame.req_id
-                        ));
-                        Some(r)
-                    }
-                    Err(e) => Some(self.fault_reply(frame.req_id, e.to_string())),
-                },
-                effect::FS_STAT => match abi::parse_fs_stat(&frame.payload) {
-                    Ok(path) => Some(self.host.fs_stat_reply(&path, frame.req_id)),
-                    Err(e) => Some(self.fault_reply(frame.req_id, e.to_string())),
-                },
-                effect::FS_TRUNCATE => match abi::parse_fs_truncate(&frame.payload) {
-                    Ok((path, size)) => match self.host.policy.truncate(&path, size) {
-                        Ok(()) => Some(HostState::reply_ok(frame.req_id, Vec::new())),
-                        Err(code) => Some(HostState::reply_err(frame.req_id, code)),
-                    },
-                    Err(e) => Some(self.fault_reply(frame.req_id, e.to_string())),
-                },
-                effect::TTY_SIZE => Some(HostState::reply_ok(
-                    frame.req_id,
-                    abi::payload_tty_size_reply(self.host.cfg.tty_cols, self.host.cfg.tty_rows),
-                )),
-                effect::GFX_SIZE => {
-                    if let Some(sink) = self.gfx.as_ref() {
-                        let (w, h) = sink.size();
-                        Some(HostState::reply_ok(
-                            frame.req_id,
-                            abi::gfx::payload_gfx_size_reply(w, h),
-                        ))
-                    } else {
-                        Some(HostState::reply_err(frame.req_id, abi::io_err::UNSUPPORTED))
-                    }
-                }
-                effect::GFX_CREATE_TEXTURE => {
-                    match abi::gfx::parse_gfx_create_texture(&frame.payload) {
-                        Ok((handle, w, h, fmt, px)) => {
-                            if handle == 0
-                                || w == 0
-                                || h == 0
-                                || fmt != abi::gfx::FMT_RGBA8
-                                || w as u32 > abi::gfx::MAX_TEX_DIM
-                                || h as u32 > abi::gfx::MAX_TEX_DIM
-                            {
-                                Some(HostState::reply_err(frame.req_id, abi::io_err::DENIED))
-                            } else if let Some(sink) = self.gfx.as_mut() {
-                                match sink.create_texture(handle, w, h, px) {
-                                    Ok(()) => Some(HostState::reply_ok(frame.req_id, Vec::new())),
-                                    Err(e) => {
-                                        self.host
-                                            .audit
-                                            .push(format!("gfx_create_texture failed: {}", e));
-                                        Some(HostState::reply_err(
-                                            frame.req_id,
-                                            abi::io_err::DENIED,
-                                        ))
-                                    }
-                                }
-                            } else {
-                                Some(HostState::reply_err(frame.req_id, abi::io_err::UNSUPPORTED))
-                            }
-                        }
-                        Err(e) => Some(self.fault_reply(frame.req_id, e.to_string())),
-                    }
-                }
-                effect::STREAM_IN => match abi::parse_stream_in(&frame.payload) {
-                    Ok((_, max)) => {
-                        if self.host.stdin_eof || !self.host.stdin.is_empty() {
-                            let take = (self.host.stdin.len() as u32).min(max) as usize;
-                            let bytes: Vec<u8> = self.host.stdin.drain(..take).collect();
-                            Some(HostState::reply_ok(frame.req_id, bytes))
-                        } else {
-                            None
-                        }
-                    }
-                    Err(e) => Some(self.fault_reply(frame.req_id, e.to_string())),
-                },
-                effect::FS_LIST
-                | effect::NET_CONNECT
-                | effect::NET_SEND
-                | effect::NET_RECV
-                | effect::SPAWN
-                | effect::AUDIO_WRITE => {
-                    Some(HostState::reply_err(frame.req_id, abi::io_err::UNSUPPORTED))
-                }
-                _ => Some(HostState::reply_err(frame.req_id, abi::io_err::UNSUPPORTED)),
+            let entry = match self.outbox.remove(i) {
+                Some(e) => e,
+                None => break,
             };
-            if let Some(r) = reply {
-                self.outbox.remove(i);
-                self.input_queue.push_back(r);
-                answered = true;
-            } else {
-                i += 1;
+            match self.answer_outbox_entry(&entry.frame) {
+                Some(r) => {
+                    self.host.recycle(entry.frame);
+                    self.input_queue.push_back(r);
+                    answered = true;
+                }
+                None => {
+                    self.outbox.insert(i, entry);
+                    i += 1;
+                }
             }
         }
         answered
     }
 
-    fn fault_reply(&self, req_id: u64, _msg: String) -> Frame {
-        HostState::reply_err(req_id, abi::io_err::UNSUPPORTED)
+    /// Compute the reply for one outbox entry (None = still pending).
+    /// Replies are built in recycled payload buffers; parsing is borrowed.
+    fn answer_outbox_entry(&mut self, frame: &Frame) -> Option<Frame> {
+        let req_id = frame.req_id;
+        if self.host.cfg.replay {
+            // Replay never re-executes an effect: the reply recorded in the
+            // trace is the only truth. Texture uploads still go to the sink so
+            // recorded frames can be re-rendered into a PNG.
+            if frame.kind == effect::GFX_CREATE_TEXTURE {
+                if let Some(sink) = self.gfx.as_mut() {
+                    if let Ok((h, w, hh, fmt, px)) =
+                        abi::gfx::parse_gfx_create_texture(&frame.payload)
+                    {
+                        if fmt == abi::gfx::FMT_RGBA8
+                            && h != 0
+                            && w > 0
+                            && hh > 0
+                            && w as u32 <= abi::gfx::MAX_TEX_DIM
+                            && hh as u32 <= abi::gfx::MAX_TEX_DIM
+                        {
+                            let _ = sink.create_texture(h, w, hh, px);
+                        }
+                    }
+                }
+            }
+            return match self.host.take_replay_reply(req_id) {
+                Ok(f) => Some(f),
+                Err(t) => {
+                    self.set_fault(format!("E-HOST: {}", t));
+                    None
+                }
+            };
+        }
+        let reply = match frame.kind {
+            effect::FS_READ => match abi::parse_fs_read_ref(&frame.payload) {
+                Ok((path, off, len)) => Some(self.host.fs_read_reply(path, off, len, req_id)),
+                Err(_) => Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED)),
+            },
+            effect::FS_WRITE => match abi::parse_fs_write_ref(&frame.payload) {
+                Ok((path, off, data)) => {
+                    Some(self.host.fs_write_reply_pooled(path, off, data, req_id))
+                }
+                Err(_) => Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED)),
+            },
+            effect::FS_STAT => match abi::parse_fs_stat_ref(&frame.payload) {
+                Ok(path) => Some(self.host.fs_stat_reply_pooled(path, req_id)),
+                Err(_) => Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED)),
+            },
+            effect::FS_TRUNCATE => match abi::parse_fs_truncate_ref(&frame.payload) {
+                Ok((path, size)) => {
+                    let res = self.host.policy.truncate(path, size);
+                    match res {
+                        Ok(()) => Some(self.host.pooled_reply_ok(req_id, &[])),
+                        Err(code) => Some(self.host.pooled_reply_err(req_id, code)),
+                    }
+                }
+                Err(_) => Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED)),
+            },
+            effect::TTY_SIZE => {
+                let mut b = [0u8; 4];
+                b[0..2].copy_from_slice(&self.host.cfg.tty_cols.to_le_bytes());
+                b[2..4].copy_from_slice(&self.host.cfg.tty_rows.to_le_bytes());
+                Some(self.host.pooled_reply_ok(req_id, &b))
+            }
+            effect::GFX_SIZE => {
+                let sz = self.gfx.as_ref().map(|s| s.size());
+                match sz {
+                    Some((w, h)) => {
+                        let mut b = [0u8; 8];
+                        b[0..4].copy_from_slice(&w.to_le_bytes());
+                        b[4..8].copy_from_slice(&h.to_le_bytes());
+                        Some(self.host.pooled_reply_ok(req_id, &b))
+                    }
+                    None => Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED)),
+                }
+            }
+            effect::GFX_CREATE_TEXTURE => {
+                match abi::gfx::parse_gfx_create_texture(&frame.payload) {
+                    Ok((handle, w, h, fmt, px)) => {
+                        if handle == 0
+                            || w == 0
+                            || h == 0
+                            || fmt != abi::gfx::FMT_RGBA8
+                            || w as u32 > abi::gfx::MAX_TEX_DIM
+                            || h as u32 > abi::gfx::MAX_TEX_DIM
+                        {
+                            Some(self.host.pooled_reply_err(req_id, abi::io_err::DENIED))
+                        } else if let Some(sink) = self.gfx.as_mut() {
+                            match sink.create_texture(handle, w, h, px) {
+                                Ok(()) => Some(self.host.pooled_reply_ok(req_id, &[])),
+                                Err(e) => {
+                                    self.host
+                                        .audit
+                                        .push(0, &format!("gfx_create_texture failed: {}", e));
+                                    Some(self.host.pooled_reply_err(req_id, abi::io_err::DENIED))
+                                }
+                            }
+                        } else {
+                            Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED))
+                        }
+                    }
+                    Err(_) => Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED)),
+                }
+            }
+            effect::STREAM_IN => match abi::parse_stream_in(&frame.payload) {
+                Ok((_, max)) => {
+                    if self.host.stdin_eof || !self.host.stdin.is_empty() {
+                        let take = (self.host.stdin.len() as u32).min(max) as usize;
+                        let mut v = self.host.pool.take(&[]);
+                        v.extend(self.host.stdin.drain(..take));
+                        Some(HostState::reply_ok_vec(req_id, v))
+                    } else {
+                        None
+                    }
+                }
+                Err(_) => Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED)),
+            },
+            effect::FS_LIST
+            | effect::NET_CONNECT
+            | effect::NET_SEND
+            | effect::NET_RECV
+            | effect::SPAWN
+            | effect::AUDIO_WRITE => {
+                Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED))
+            }
+            _ => Some(self.host.pooled_reply_err(req_id, abi::io_err::UNSUPPORTED)),
+        };
+        reply
     }
 
     // ---- POSIX machine ------------------------------------------------------
 
     fn pump_posix(&mut self) {
+        let mut auto_jumps = 0usize;
         loop {
             if self.fault.is_some() || self.exit_code.is_some() {
                 break;
             }
             let mut progress = false;
+            // Apply gfx effects queued by syscalls since the last resume.
+            self.drain_posix_effects();
+            if self.fault.is_some() || self.exit_code.is_some() {
+                break;
+            }
             {
                 let wait = self.posix.as_ref().and_then(|p| p.wait.clone());
                 match wait {
@@ -835,8 +964,10 @@ impl Runtime {
                                     break;
                                 }
                                 progress = true;
-                            } else if self.host.cfg.auto_clock {
+                            } else if self.host.cfg.auto_clock && auto_jumps < MAX_POSIX_AUTO_JUMPS
+                            {
                                 // Everything is asleep: jump the virtual clock to the wake time.
+                                auto_jumps += 1;
                                 self.host.clock_ms = w.wake_ms;
                                 if let Some(p) = &mut self.posix {
                                     p.wait = None;
@@ -873,6 +1004,43 @@ impl Runtime {
                                 }
                                 progress = true;
                             }
+                        } else if w.action_is_gfx() {
+                            // A gfx request suspended the call; the drain above
+                            // produced its reply. Deliver it and resume.
+                            let reply = self.host.posix_replies.pop_front();
+                            match reply {
+                                Some(reply) if reply.req_id == w.req_id => {
+                                    self.host.record_input(&reply);
+                                    let val = match self.apply_posix_reply(&reply, &w.action) {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            self.set_fault(e);
+                                            break;
+                                        }
+                                    };
+                                    if let Some(p) = &mut self.posix {
+                                        p.wait = None;
+                                    }
+                                    if let Err(e) = self.resume_posix(val) {
+                                        self.set_fault(e);
+                                        break;
+                                    }
+                                    progress = true;
+                                }
+                                Some(reply) => {
+                                    self.set_fault(format!(
+                                        "internal: gfx reply req mismatch: expected {}, got {}",
+                                        w.req_id, reply.req_id
+                                    ));
+                                    break;
+                                }
+                                None => {
+                                    self.set_fault(
+                                        "internal: gfx reply missing for suspended call",
+                                    );
+                                    break;
+                                }
+                            }
                         } else {
                             self.set_fault("internal: unexpected posix wait kind");
                             break;
@@ -904,6 +1072,40 @@ impl Runtime {
                 break;
             }
         }
+        // Apply effects queued by the last resume (a frame drawn just before
+        // blocking on input or exiting).
+        self.drain_posix_effects();
+    }
+
+    /// Apply gfx effects emitted by POSIX syscalls to the attached sink.
+    /// Synchronous effects (frame, destroy texture) are executed now; async
+    /// ones (texture upload, viewport query) leave a reply frame in
+    /// `host.posix_replies` that resumes the suspended call.
+    fn drain_posix_effects(&mut self) {
+        if self.host.pending_effects.is_empty() {
+            return;
+        }
+        let mut pend = std::mem::take(&mut self.host.pending_effects);
+        for f in &pend {
+            match f.kind {
+                effect::GFX_CREATE_TEXTURE | effect::GFX_SIZE => {
+                    if let Some(r) = self.answer_outbox_entry(f) {
+                        self.host.posix_replies.push_back(r);
+                    }
+                }
+                _ => {
+                    let fr = FrameRef {
+                        kind: f.kind,
+                        flags: f.flags,
+                        req_id: f.req_id,
+                        payload: &f.payload,
+                    };
+                    self.handle_step_effect(fr);
+                }
+            }
+        }
+        pend.clear();
+        self.host.pending_effects = pend;
     }
 
     fn call_posix_start(&mut self) {
@@ -991,19 +1193,17 @@ impl Runtime {
     ) -> Result<ReplayReport, RtError> {
         let mut recorded_inputs: VecDeque<Frame> = VecDeque::new();
         let mut recorded_effects: Vec<Frame> = Vec::new();
-        let inputs_total = trace
-            .records
-            .iter()
-            .filter(|r| matches!(r, TraceRecord::Input(_)))
-            .count();
-        for rec in &trace.records {
-            match rec {
-                TraceRecord::Input(bytes) => {
+        let mut inputs_total = 0usize;
+        for i in 0..trace.len() {
+            let (tag, bytes) = trace.record(i);
+            match tag {
+                1 => {
                     let f = abi::decode_frame(bytes)
                         .map_err(|e| RtError::Abi(format!("trace input: {}", e)))?;
                     recorded_inputs.push_back(f);
+                    inputs_total += 1;
                 }
-                TraceRecord::Effects(bytes) => {
+                _ => {
                     let fs = abi::decode_effects(bytes)
                         .map_err(|e| RtError::Abi(format!("trace effects: {}", e)))?;
                     recorded_effects.extend(fs);
@@ -1036,7 +1236,29 @@ impl Runtime {
             Personality::Posix => {
                 rt.host.replay_inputs = recorded_inputs;
                 rt.host.cfg.auto_reply = true;
-                rt.pump();
+                rt.host.replay_effect_kinds = recorded_effects.iter().map(|f| f.kind).collect();
+                // Mirror the live script driver: keep pumping while the guest
+                // makes progress (each pump advances at most
+                // MAX_POSIX_AUTO_JUMPS sleeps), stop at exit/trap or when the
+                // guest blocks with nothing left to deliver.
+                let mut guard = 0usize;
+                loop {
+                    let gen_before = rt.host.replay_generated.len();
+                    let in_before = rt.host.replay_inputs.len();
+                    rt.pump();
+                    if rt.is_done() {
+                        break;
+                    }
+                    if rt.host.replay_generated.len() == gen_before
+                        && rt.host.replay_inputs.len() == in_before
+                    {
+                        break;
+                    }
+                    guard += 1;
+                    if guard >= 100_000 {
+                        break;
+                    }
+                }
                 consumed = inputs_total - rt.host.replay_inputs.len();
             }
         }
@@ -1133,6 +1355,29 @@ impl PendingSys {
     fn action_is_read(&self) -> bool {
         matches!(self.action, ResumeAction::ReadInto { .. })
     }
+    /// A gfx syscall (create texture / viewport size) suspended the call.
+    fn action_is_gfx(&self) -> bool {
+        matches!(
+            self.action,
+            ResumeAction::ReturnValue | ResumeAction::GfxSize { .. }
+        )
+    }
+}
+
+/// Walk an effects_stream once and check its framing; returns the frame count.
+fn validate_effects_stream(bytes: &[u8]) -> Result<u32, abi::AbiError> {
+    let mut view = abi::EffectsView::new(bytes)?;
+    while view.next()?.is_some() {}
+    let count = view.count();
+    view.finish()?;
+    Ok(count)
+}
+
+/// Walk an `EFF_GFX_FRAME` payload once and check every command shape.
+fn validate_gfx_payload(bytes: &[u8]) -> Result<(), abi::AbiError> {
+    let mut view = abi::gfx::FrameView::new(bytes)?;
+    while view.next()?.is_some() {}
+    view.finish()
 }
 
 fn is_async_kind(kind: u16) -> bool {

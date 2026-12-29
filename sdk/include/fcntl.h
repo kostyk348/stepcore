@@ -7,6 +7,10 @@
 extern "C" {
 #endif
 
+/* POSIX programs that include <fcntl.h> and use read/write/close expect
+ * their declarations to be visible; pull in <unistd.h> like glibc does. */
+#include <unistd.h>
+
 #define O_RDONLY   0
 #define O_WRONLY   1
 #define O_RDWR     2

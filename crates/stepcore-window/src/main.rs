@@ -59,6 +59,9 @@ impl GfxSink for WindowGfx {
     fn draw_frame(&mut self, cmds: &[GfxCmd], _now_ms: u64) -> Result<bool, String> {
         Ok(self.renderer.borrow_mut().draw_cmds(cmds)?.presented)
     }
+    fn draw_packet(&mut self, payload: &[u8], _now_ms: u64) -> Result<bool, String> {
+        Ok(self.renderer.borrow_mut().draw_packet(payload)?.presented)
+    }
     fn size(&self) -> (u32, u32) {
         let r = self.renderer.borrow();
         (r.width(), r.height())
@@ -185,12 +188,16 @@ impl App {
         let Some(surface) = self.surface.as_mut() else {
             return;
         };
-        let fb = match self.renderer.borrow().last_presented().cloned() {
-            Some(f) => f,
-            None => return,
+        let (fb_w, fb_h) = {
+            let r = self.renderer.borrow();
+            let fb = match r.last_presented() {
+                Some(f) => f,
+                None => return,
+            };
+            (fb.width, fb.height)
         };
-        let w = NonZeroU32::new(fb.width.max(1)).unwrap();
-        let h = NonZeroU32::new(fb.height.max(1)).unwrap();
+        let w = NonZeroU32::new(fb_w.max(1)).unwrap();
+        let h = NonZeroU32::new(fb_h.max(1)).unwrap();
         if let Err(e) = surface.resize(w, h) {
             eprintln!("stepcore-window: resize failed: {}", e);
             return;
@@ -201,6 +208,12 @@ impl App {
                 eprintln!("stepcore-window: buffer failed: {}", e);
                 return;
             }
+        };
+        // Copy pixels straight from the renderer's presented buffer (no clone).
+        let r = self.renderer.borrow();
+        let fb = match r.last_presented() {
+            Some(f) => f,
+            None => return,
         };
         let n = buffer.len().min((fb.rgba.len() / 4) as usize);
         for i in 0..n {

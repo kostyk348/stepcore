@@ -1,5 +1,55 @@
 # Changelog
 
+## 0.3.0 — 2026-12-29
+
+Zero host allocations per step in steady state + real SDL 1.2 games on the gfx2d profile.
+
+- **Zero-alloc hot path (goal from map §11).** `stepcore-wasm`: call frames keep no `Vec`
+  fields (labels/local slots live on flat state stacks), `call_into`/`resume_into` write results
+  into a caller slice; `stepcore-abi`: borrowed `FrameRef`/`CmdRef`/`FrameView` decode, borrowed
+  `parse_*_ref` helpers, `Frame::encode_into`, and `TraceLog` rewritten as one byte arena plus a
+  `TraceRec` index; `stepcore-gfx`: `draw_packet` on borrowed payloads and a `last_presented`
+  frame buffer with no clone per present; `stepcore-rt`: `PayloadPool` (best-fit recycle),
+  `LogBuf` arena, borrowed effect handling in `handle_step_effect`, zero-alloc `Policy::resolve`
+  (no `canonicalize`, component-wise symlink check, reusable scratch); CLI `budget`/`demo` add
+  a steady-state window (after 3 warm-up steps).
+- **Result** (release, Windows 11 x86_64): steady-state **0.000 host allocs/step** for log-only
+  step cores and gfx2d frames (breakout, mandel texture re-upload) — asserted by a new counting
+  allocator test suite `crates/stepcore-rt/tests/alloc_budget.rs` (4 tests). Whole-scenario
+  allocs: kilo 56,365 → **248**, 2048 185,356 → **732**. Remaining non-zero: `std::fs` path
+  conversion in `FS_WRITE` on Windows (≤3 transient allocs per write, documented exception) and
+  the pool/trace growth during warm-up.
+- **SDL 1.2 shim over gfx2d (POSIX).** New syscall-gate kinds 10..14 (`SC_GFX_FRAME`,
+  `SC_GFX_CREATE_TEXTURE`, `SC_GFX_DESTROY_TEXTURE`, `SC_GFX_SIZE`, `SC_POLL_IN`) documented in
+  `docs/ABI.md §7.1`; `sdk/sdl-shim/SDL/SDL.h` + `sdk/sdl-shim/sdl.c` implement SDL video
+  (16-bpp RGB565 surface, flip/update/fill/blit), keyboard events, ticks/delay on top of them.
+  POSIX apps emit the same `EFF_GFX_*` effects as step cores, through the same sink, replay
+  and PNG snapshot path. New `sdk/include/{math.h,sys/stat.h}` and `sdk/libc-shim/math.c`.
+- **New app `spout`** — real SDL 1.2 cave-flyer (Kuni, 2002, MIT), upstream C sources vendored
+  unmodified (`apps/spout/vendor`), rebuilt to `dist/spout.wasm` (40 KB) by `tools/build-apps.sh`.
+- **POSIX gfx replay fixed and extended**: replay now takes every reply from the trace
+  (gfx replies included), mirrors `SC_POLL_IN` from the recorded effect stream, advances sleep
+  deadlines on the virtual clock and pumps until the guest stops making progress. Spout trace
+  replays byte-identically: 70/70 inputs, 137/137 effects, same digest; replay reproduces a
+  byte-identical PNG snapshot.
+- **CLI**: `--shot-every DIR` dumps every presented frame as a PNG sequence (`frame-00001.png`…)
+  for `run --gfx`; `demo` grows to **25 checks** (spout run + pixel assertions + replay match);
+  `tests/conformance.sh` grows to **35 checks** (spout exit/frames/PNG, determinism, replay
+  match, replay PNG equality).
+- **Tooling**: `tools/make_gif.py` (zero-dependency PNG reader + GIF89a LZW writer, adaptive
+  palette or 6×7×6 cube, dedupe, integer downscale) builds `docs/gifs/{spout,breakout,mandel}.gif`
+  from the headless frame dump; `tools/build-apps.sh` builds with zig cc (clang wasm32) and
+  passes `-Wl,--strip-debug` (modules shrank ~2–6%).
+- **Docs**: `docs/ABI.md §7.1/§8`, `docs/ARCH.md`, `docs/BUDGETS.md` (0.3.0 measurements),
+  `docs/PROVENANCE.md`, `README.md`/`README.ru.md` (spout, GIFs, new numbers, honest
+  limitations), `docs/adr/0003-*.md`, `apps/spout/README.md`, `docs/shots/spout*.png`.
+- **Tests**: 121 Rust tests (was 118; +4 `alloc_budget`, +1 wasm `call_into`, -2 net),
+  demo 25/25, conformance 35/35.
+
+Known gaps: the SDL shim is a video+keyboard subset (no audio/joystick/timers/mouse);
+spout renders ~8–9 frames/s headless in the interpreter; gfx3d/audio/net/spawn remain absent;
+the "cheap fork" idea from `v-universal` is recorded as ADR 0003 but not implemented yet.
+
 ## 0.2.0 — 2026-12-28
 
 Stage 1 of the architecture map: desktop window host + gfx2d.

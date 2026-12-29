@@ -18,6 +18,15 @@ pub trait GfxSink {
     /// was presented (GFX_PRESENT executed).
     fn draw_frame(&mut self, cmds: &[GfxCmd], now_ms: u64) -> Result<bool, String>;
 
+    /// Execute one validated `EFF_GFX_FRAME` payload straight from the wire
+    /// bytes. The default decodes a `Vec<GfxCmd>`; sinks backed by the
+    /// software renderer override it to stream commands without allocating.
+    /// Returns Ok(true) if the frame was presented.
+    fn draw_packet(&mut self, payload: &[u8], now_ms: u64) -> Result<bool, String> {
+        let cmds = stepcore_abi::gfx::decode_gfx_frame(payload).map_err(|e| e.to_string())?;
+        self.draw_frame(&cmds, now_ms)
+    }
+
     /// Viewport size in pixels (answered to EFF_GFX_SIZE).
     fn size(&self) -> (u32, u32);
 }

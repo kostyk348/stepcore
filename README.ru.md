@@ -4,8 +4,8 @@
 
 ![banner](docs/banner.png)
 
-[![tests](https://img.shields.io/badge/tests-118%20rust%20%2B%2022%20demo%20%2B%2028%20conformance-brightgreen)](#тесты-и-доказательства)
-[![version](https://img.shields.io/badge/version-0.2.0-blue)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-121%20rust%20%2B%2025%20demo%20%2B%2035%20conformance-brightgreen)](#тесты-и-доказательства)
+[![version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-headless%20linux%20%2F%20wasm32-lightgrey)](#что-в-коробке)
 
@@ -23,10 +23,13 @@ StepCore — детерминированная платформа прилож�
 
 Это работающий срез до этапа 1 карты включительно: ABI 1.0 + headless-хост, интерпретатор
 Wasm без зависимостей с приостановкой/возобновлением, C libc-шим, **gfx2d командный буфер**
-с программным рендерером и desktop-хостом с окном — и пять приложений: эталонный
-`hello-step`, **breakout** (2D-игра) и **mandel** (утилита-просмотрщик множества Мандельброта)
-на профиле gfx2d, а также **kilo** (редактор) и **2048** (игра), пересобранные из
-оригинальных Linux-исходников.
+с программным рендерером и desktop-хостом с окном, **ноль аллокаций хоста на шаг** в
+установившемся режиме (0.000 аллокаций/шаг для step-ядер и gfx2d после прогрева — это
+доказывает тест со считающим аллокатором) — и шесть приложений: эталонный `hello-step`,
+**breakout** (2D-игра) и **mandel** (утилита-просмотрщик множества Мандельброта) на профиле
+gfx2d, **kilo** (редактор) и **2048** (игра), пересобранные из оригинальных Linux-исходников,
+и **Spout** — настоящая SDL 1.2-игра, пересобранная без правок исходников 2002 года против
+SDL 1.2-шима, который превращает `SDL_Flip` в эффекты gfx2d.
 
 ## Что в коробке
 
@@ -37,10 +40,11 @@ Wasm без зависимостей с приостановкой/возобн�
 | `stepcore-wasm` | `crates/stepcore-wasm` | парсер/валидатор WebAssembly MVP + интерпретатор с **suspend / resume / yield** (стек вызовов — данные) |
 | `stepcore-rt` | `crates/stepcore-rt` | машинки процессов (step + POSIX), очередь эффектов (таймаут, отмена, backpressure, порядок), маршрутизация `GfxSink`, capability-политика, виртуальные часы, replay трасс |
 | `stepcore-gfx` | `crates/stepcore-gfx` | целочисленный программный рендерер (clear / rect / sprite / text, битмап-шрифт 8x16) + детерминированный PNG-кодек |
-| CLI `stepcore` | `crates/stepcore-cli` | headless-хост: `run`, `replay`, `budget`, `demo`, экранный ANSI-снимок, `--gfx`/`--shot` PNG-снимки |
+| CLI `stepcore` | `crates/stepcore-cli` | headless-хост: `run`, `replay`, `budget`, `demo`, экранный ANSI-снимок, `--gfx`/`--shot` PNG-снимки, дамп кадров `--shot-every DIR` |
 | `stepcore-window` | `crates/stepcore-window` | desktop-хост с окном (winit 0.30 + softbuffer 0.4 — единственный крейт с внешними зависимостями): тики 60 Гц, клавиатура → `IN_KEY`, презентация кадров |
-| C SDK | `sdk/` | step-core SDK, gfx2d SDK, libc-шим + crt0, заголовки |
-| приложения | `apps/`, `dist/` | `hello-step`, `breakout`, `mandel` (step cores), `kilo`, `game2048` (POSIX, вендоренные исходники без правок) |
+| C SDK | `sdk/` | step-core SDK, gfx2d SDK, libc-шим + crt0, **SDL 1.2-шим** (`sdk/sdl-shim/`), заголовки |
+| приложения | `apps/`, `dist/` | `hello-step`, `breakout`, `mandel` (step cores), `kilo`, `game2048`, `spout` (POSIX, вендоренные исходники без правок) |
+| GIF | `docs/gifs/`, `tools/make_gif.py` | анимированные записи, отрендеренные headless-рендерером из реального потока кадров: Spout, breakout, mandel (энкодер на Python без зависимостей) |
 
 Экраны, отрендеренные `stepcore run` из реального байтового потока консоли:
 
@@ -54,6 +58,19 @@ Wasm без зависимостей с приостановкой/возобн�
 |---|---|---|
 | ![breakout](docs/shots/breakout.png) | ![mandel](docs/shots/mandel.png) | ![window](docs/shots/breakout-window.png) |
 
+Spout — настоящая SDL 1.2-игра (Kuni, 2002, MIT), пересобранная из неизменённых C-исходников
+против SDL 1.2-шима (POSIX + gfx2d), отрендеренная тем же программным рендерером:
+
+| spout, кадр целиком | spout, увеличенное поле |
+|---|---|
+| ![spout](docs/shots/spout.png) | ![spout zoom](docs/shots/spout-zoom.png) |
+
+Анимированные записи (`docs/gifs/`, собраны `tools/make_gif.py` из `--shot-every DIR`):
+
+| Spout | breakout | mandel |
+|---|---|---|
+| ![spout gif](docs/gifs/spout.gif) | ![breakout gif](docs/gifs/breakout.gif) | ![mandel gif](docs/gifs/mandel.gif) |
+
 ## Быстрый старт
 
 Нужны: Rust ≥ 1.75, `clang` с целью wasm32 (`wasm-ld`), `llvm-nm` (проверка импортов/экспортов
@@ -63,9 +80,9 @@ Wasm без зависимостей с приостановкой/возобн�
 ```bash
 cargo build --release            # target/release/stepcore + stepcore-window
 bash tools/build-apps.sh         # пересборка dist/*.wasm из C-исходников (clang -> wasm32)
-./target/release/stepcore demo   # самопроверка end-to-end: ожидается 22/22 checks passed
-cargo test --workspace           # 118 Rust-тестов
-bash tests/conformance.sh ./target/release/stepcore   # 28 проверок conformance
+./target/release/stepcore demo   # самопроверка end-to-end: ожидается 25/25 checks passed
+cargo test --workspace           # 121 Rust-тест
+bash tests/conformance.sh ./target/release/stepcore   # 35 проверок conformance
 ```
 
 ### Запуск портированных приложений без экрана
@@ -99,6 +116,15 @@ printf 'tick 16\nkey space\ntick 16\nkey right\ntick 16\n' > /tmp/breakout.scrip
 ./target/release/stepcore-window dist/breakout.wasm
 #    X11 end-to-end (XTEST-клавиши + скриншот окна + чистый выход):
 bash scripts/e2e_gfx_window.sh ./target/release/stepcore-window dist/breakout.wasm docs/shots/breakout-window.png
+
+# 8. spout: настоящая SDL 1.2-игра (POSIX + SDL-шим -> gfx2d), headless-снимок и replay
+printf 'key enter\nkey a\neof\n' > /tmp/spout.script
+./target/release/stepcore run dist/spout.wasm --gfx --shot /tmp/spout.png --script /tmp/spout.script --sandbox /tmp/sb-spout --trace /tmp/spout.sctrace
+./target/release/stepcore replay dist/spout.wasm --trace /tmp/spout.sctrace --gfx --shot /tmp/spout-replay.png
+
+# 9. анимированный GIF из дампа кадров (PNG-кадры пишет headless-рендерер)
+./target/release/stepcore run dist/breakout.wasm --gfx --shot-every /tmp/br-frames --script /tmp/breakout.script --sandbox /tmp/sb-gif
+python tools/make_gif.py /tmp/br-frames /tmp/breakout.gif --scale 2 --fps 12
 ```
 
 `run --json` печатает машиночитаемую сводку (`exit`, `fault`, `steps`, `effects`, `logs`,
@@ -123,10 +149,10 @@ bash scripts/e2e_gfx_window.sh ./target/release/stepcore-window dist/breakout.wa
 ## Как это устроено
 
 ```
-apps:  hello-step (step core)                 kilo, game2048 (POSIX, пересобраны из C)
-             |                                     |
-sdk:   stepcore_sdk.h + gfx2d/stepcore_gfx.h        libc-shim (shim.c) + crt0.c
-             |                                       | один импорт: sc.sys(kind, ptr, len)
+apps:  hello-step (step core)                 kilo, game2048, spout (POSIX, пересобраны из C)
+             |                                     |            |
+sdk:   stepcore_sdk.h + gfx2d/stepcore_gfx.h        libc-shim + crt0   sdl-shim (SDL 1.2)
+             |                                       | один импорт: sc.sys(kind, ptr, len) 10..14
 ABI:   input_frame / effects_stream / manifest.json / gfx-кадр                (stepcore-abi)
              |                                       |
 runtime: step-машина + GfxSink  |  POSIX-машина (приостановка на блокирующих вызовах) (stepcore-rt)
@@ -159,6 +185,17 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
    `E-PROFILE` (headless: нужен `--gfx`); опциональный `gfx2d` деградирует. Записанная трасса
    воспроизводит те же кадры и **побайтово тот же PNG-снимок** (проверяется demo и conformance).
 
+4. **SDL 1.2-шим поверх gfx2d** (`sdk/sdl-shim/`, POSIX-личность) — настоящие SDL 1.2-игры
+   пересобираются без правок: `SDL_SetVideoMode` выделяет 16-битную RGB565-поверхность в
+   памяти гостя (`SC_GFX_SIZE`, вид 13 — размер вьюпорта у хоста), `SDL_Flip` конвертирует её
+   в RGBA8, загружает текстурой (`SC_GFX_CREATE_TEXTURE`, вид 11, приостанавливает вызов) и
+   показывает `CLEAR + SPRITE(весь вьюпорт) + PRESENT` одним `EFF_GFX_FRAME` (`SC_GFX_FRAME`,
+   вид 10). `SDL_PollEvent` читает stdin (`SC_POLL_IN`, вид 14 — неблокирующая проверка
+   готовности) и превращает байты в SDL-события клавиш; `SDL_Delay`/`SDL_GetTicks` идут по
+   виртуальным часам (`SC_SLEEP`, `SC_NOW_US`). Это те же эффекты gfx2d, что у step-ядер:
+   POSIX-игры проходят через ту же очередь, рендерер, PNG-снимок и replay трасс. Spout (ниже) —
+   доказывающий пример.
+
 Семантика эффектов реализована и проверена в `crates/stepcore-rt/tests/semantics.rs`:
 
 - **детерминизм / replay** — одинаковые входы → побайтово одинаковая трасса; replay совпадает,
@@ -172,21 +209,28 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
 - **частичный ввод-вывод** — `FS_READ` возвращает фактические байты, ответ `FS_WRITE` — `written: u32`;
 - **бюджеты** — модуль обязан объявить максимум памяти в пределах `budget.mem_bytes`;
   отсутствие требуемого профиля у хоста — понятный отказ запуска; трэп гостя — фолт
-  `E-TRAP`/`E-ABI`, а не падение хоста.
+  `E-TRAP`/`E-ABI`, а не падение хоста;
+- **POSIX gfx + replay** — `crates/stepcore-rt/tests/alloc_budget.rs` доказывает, что горячий
+  путь в установившемся режиме ничего не аллоцирует (step-ядра, кадры gfx2d, перезагрузка
+  текстуры); conformance доказывает, что трасса Spout воспроизводится побайтово (`70/70`
+  входов, `137/137` эффектов) и даёт побайтово тот же PNG-снимок.
 
 ## Тесты и доказательства
 
 Реальный вывод этого рабочего дерева лежит в [docs/DEMO.txt](docs/DEMO.txt) и
 [docs/CONFORMANCE.txt](docs/CONFORMANCE.txt):
 
-- `cargo test --workspace` → **118 passed** (abi 39 вкл. gfx-кодек, wasm 30, rt unit 7, rt
-  semantics 12, rt gfx_sink 6, gfx-рендерер 16, cli 8); фаззинг парсера: 60 000 случайных/
-  мутированных wasm-буферов, wire+JSON: 100 000 буферов, PNG-декод на битом вводе — без паник.
-- `stepcore demo` → **22/22 проверок**: детерминизм и replay hello-step, правка/сохранение и экран
+- `cargo test --workspace` → **121 passed** (abi 39 вкл. gfx-кодек, wasm 30, rt unit 6, rt
+  semantics 12, rt gfx_sink 6, **alloc_budget 4** со считающим глобальным аллокатором,
+  gfx-рендерер 16, cli 8); фаззинг парсера: 60 000 случайных/мутированных wasm-буферов,
+  wire+JSON: 100 000 буферов, PNG-декод на битом вводе — без паник.
+- `stepcore demo` → **25/25 проверок**: детерминизм и replay hello-step, правка/сохранение и экран
   kilo, ходы и экран 2048, кадры breakout + проверки пикселей (фон, кирпичи, платформа),
-  PNG-roundtrip, **байт-идентичный PNG из replay**, цвета фрактала mandel и replay.
-- `tests/conformance.sh` → **28 passed, 0 failed** (плюс `--gfx/--shot`, равенство PNG из replay,
-  отказ `E-PROFILE` без `--gfx`).
+  PNG-roundtrip, **байт-идентичный PNG из replay**, цвета фрактала mandel и replay,
+  **spout** (SDL 1.2-игра): запуск + пиксели кадра + совпадение replay трассы.
+- `tests/conformance.sh` → **35 passed, 0 failed** (плюс `--gfx/--shot`, равенство PNG из replay,
+  отказ `E-PROFILE` без `--gfx`, детерминизм spout: два прогона → побайтово одинаковый PNG,
+  replay MATCH, равенство PNG из replay).
 - `scripts/e2e_gfx_window.sh` на X11 → PASS: живое окно `stepcore-window`, XTEST-клавиши доходят,
   Escape завершает с `exit=Some(0)`, `frames_presented=143–150` за ~2.5 с (~57 fps), снят скриншот
   окна 640x480 (`docs/shots/breakout-window.png`).
@@ -195,12 +239,16 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
 
 | метрика | измерено |
 |---|---|
-| размер модуля | hello-step 4 132 Б · breakout 7 025 Б · mandel 6 101 Б · 2048 32 065 Б · kilo 45 885 Б |
-| время шага (release) | hello-step p50 12,9 мкс · breakout p50 55 мкс (p99 3,36 мс — загрузка текстур) · mandel p99 203 мс (пересчёт текстуры по клавише) |
-| пик памяти гостя | hello-step 1,25 МБ · breakout 512 КБ · mandel 576 КБ · kilo/2048 192 КБ |
-| аллокации хоста на шаг | **40,2** hello-step · **930** breakout · **85 782** mandel — цель 0 **пока не достигнута** |
+| размер модуля | hello-step 3 985 Б · breakout 6 908 Б · mandel 6 101 Б · 2048 31 370 Б · kilo 43 262 Б · spout 40 454 Б |
+| время шага (release) | hello-step p50 9,1 мкс · breakout p50 27,8 мкс (p99 1,76 мс — загрузка текстуры) · mandel p99 ~180 мс (пересчёт текстуры по клавише) |
+| пик памяти гостя | hello-step 1,25 МБ · breakout 512 КБ · mandel 576 КБ · kilo/2048 192 КБ · spout 1,0 МБ (917 КБ) |
+| аллокации хоста на шаг | **0,000 в установившемся режиме** для log-only и gfx2d (тесты `alloc_budget`); CLI `budget` hello-step 2,33/шаг (из них 2,0 — `std::fs` на Windows: путь → UTF-16 в `FS_WRITE`-тике, документированное исключение); breakout 1,39/шаг всего, **0,000 steady** |
+| аллокации хоста на сценарий | kilo **248** (было 56 365 в 0.2.0) · 2048 **732** (было 185 356) · spout **716** на 137 эффектов |
 | темп кадров окна (X11 e2e) | 143–150 кадров за ~2,5 с ≈ 57 fps при 640x480 |
-| RSS хоста в бюджетных прогонах | 3,4–5,7 МБ |
+| RSS хоста в бюджетных прогонах | 3,4–5,7 МБ (Linux; на Windows не отчитывается) |
+
+Числа выше перемерены для 0.3.0 на Windows 11 x86_64, release; числа 0.2.0 на Linux и полная
+методика — в [docs/BUDGETS.md](docs/BUDGETS.md).
 
 ## Честные ограничения
 
@@ -212,15 +260,28 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
   / `ENOSYS`. Ничего не додумано молча (открытые решения владельца из §14 карты остаются
   открытыми, см. [docs/adr/0001-mvp-decisions.md](docs/adr/0001-mvp-decisions.md),
   [docs/adr/0002-gfx2d-and-desktop-host.md](docs/adr/0002-gfx2d-and-desktop-host.md)).
-- **gfx2d — только для step-ядер** — SDL-шима для POSIX-приложений пока нет. Оконный хост —
-  одно окно фиксированного размера (Linux/X11 проверен; путь Wayland компилируется через winit),
-  без resize, геймпада и аудио; рендерер — целочисленный пиксель-арт (nearest, без сглаживания).
-  `mandel` пересчитывает текстуру 160×120×64 в интерпретаторе (~200 мс на клавишу).
+- **SDL 1.2-шим — подмножество «видео + клавиатура»** (`sdk/sdl-shim/SDL/SDL.h`): 16-битные
+  RGB565-поверхности, `SDL_Flip/UpdateRect/FillRect/BlitSurface/MapRGB/Lock/Unlock`,
+  `SDL_PollEvent`/`SDL_GetKeyState`, `SDL_GetTicks`/`SDL_Delay`. Нет аудио-микшера, джойстика,
+  CD/потоков/GL/таймер-подсистемы, 8-битных палитр, событий мыши, `SDL_ConvertSurface` и
+  масштабирования внутри SDL (презентер растягивает поверхность 320×240 на весь вьюпорт).
+  Spout использует только поддерживаемое подмножество и собирается без правок.
+- **spout даёт ~8–9 представленных кадров в секунду без экрана** (≈115 мс на кадр в
+  интерпретаторе: конверсия 320×240 RGB565 → RGBA8 + nearest-апскейл до 640×480 + интерпретатор
+  Wasm). Это витрина корректности и детерминизма, а не скорости; лечится AOT/JIT и нативным
+  масштабированием при презентации.
+- **Оконный хост** — одно окно фиксированного размера (Linux/X11 проверен; путь Wayland
+  компилируется через winit), без resize, геймпада и аудио; рендерер — целочисленный
+  пиксель-арт (nearest, без сглаживания). `mandel` пересчитывает текстуру 160×120×64 в
+  интерпретаторе (~180–200 мс на клавишу).
 - **`fork()` возвращает `ENOSYS`** в libc-шиме (§9 карты: идею fork владельца здесь не изобретают).
-- **Ноль аллокаций на шаг не достигнут** (40,2/шаг hello-step, 930/шаг breakout, 85 782/шаг
-  mandel; дальше — арена и заимствованные буферы текстур).
-- **Интерпретация, не AOT** — шаг ~13 мкс на этой машине; интерпретатор — обязательный запасной
-  профиль §4.1 карты, AOT/JIT встанет за тот же `Instance`/`Host` позже.
+- **Ноль аллокаций хоста на шаг достигнут только в установившемся режиме** (0,000/шаг после
+  прогрева для log-only и gfx2d — доказано тестом). Не ноль: первые шаги, растущие пулы, и
+  конвертация пути внутри `std::fs` при `FS_WRITE` на Windows (документированное исключение,
+  ≤3 временных аллокаций на запись). POSIX-приложения аллоцируют в libc-шиме как обычно
+  (kilo 248 / 2048 732 аллокации на сценарий, было 56 тыс. / 185 тыс.).
+- **Интерпретация, не AOT** — шаг ~9–13 мкс на этой машине, кадр spout ~115 мс; интерпретатор —
+  обязательный запасной профиль §4.1 карты, AOT/JIT встанет за тот же `Instance`/`Host` позже.
 - **Валидация Wasm структурная** (секции, индексы, лимиты, опкоды); полной проверки типов
   стека операндов нет — ошибки типов/арности ловятся трэпом в рантайме. Ограничители движка:
   4096 страниц (256 МиБ) памяти, 4096 кадров вызовов. Без SIMD/потоков/исключений/GC/tail calls.
@@ -228,9 +289,11 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
   `fcntl` — `ENOSYS`; обработчики сигналов сохраняются, но не доставляются; `tcgetattr` отдаёт
   нули, `tcsetattr` — no-op; `select` сообщает читаемым только fd 0; `strtod` — десятичный с
   экспонентой (без hex/inf/nan); `sscanf` — практическое подмножество; только статическая линковка.
-- **Replay POSIX** записывает ответы эффектов, но не явные сдвиги часов из `tick`; трассы
-  консольных приложений, не вызывающих `sleep`, воспроизводятся идентично (kilo и 2048 — да,
-  проверено).
+- **Replay POSIX** записывает ответы эффектов, но не явные сдвиги часов из `tick`. Консольные
+  приложения без `sleep` воспроизводятся идентично (kilo и 2048 — проверено). Приложения со
+  `sleep` (spout) тоже воспроизводятся идентично, если виртуальные часы двигаются автоматически:
+  драйвер replay продвигает дедлайны `sleep`, как живой прогон, и отвечает на `SC_POLL_IN` по
+  записанному потоку (spout: 70/70 входов, 137/137 эффектов — проверено).
 - **CI в GitHub Actions ещё не прогнан** — workflow лежит в [tools/ci.workflow.yml](tools/ci.workflow.yml)
   и локально повторяется тремя командами выше; для push файла workflow нужен scope `workflow`.
 
@@ -241,8 +304,11 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
   `clang --target=wasm32 -nostdlib -O2 -Wl,--no-entry -Wl,--export=step -Wl,--export=sc_in_buf -Wl,--export=sc_state_buf -Wl,--export-memory -Wl,--max-memory=<bytes> -Wl,-z,stack-size=65536`.
   Важно: `-Wl,--export-memory` (обычный `--export=memory` с этим wasm-ld падает).
 - **POSIX-приложение**: собрать C против `sdk/include` (`-nostdinc -isystem $(clang -print-resource-dir)/include -isystem sdk/include`)
-  и слинковать `sdk/libc-shim/crt0.c` + `shim.c`, экспортируя `_start`, `sc_args_buf`, `memory`.
-  Пример — `tools/build-apps.sh`.
+  и слинковать `sdk/libc-shim/crt0.c` + `shim.c` (+ `math.c`), экспортируя `_start`,
+  `sc_args_buf`, `memory`. Пример — `tools/build-apps.sh`.
+- **SDL 1.2-приложение**: то же, что POSIX, плюс `-I sdk/sdl-shim sdk/sdl-shim/sdl.c`; в
+  манифесте `profiles: ["core","gfx2d"]`; `--max-memory` — с запасом на 16-битную поверхность
+  ×2 и 4-байтный RGBA-буфер конверсии (для Spout: 16 МБ). Пример — `apps/spout`.
 - Добавить `dist/<name>.manifest.json` по [docs/ABI.md §5](docs/ABI.md) (строгий JSON, неизвестные поля отвергаются).
 
 ## Структура репозитория
@@ -254,16 +320,18 @@ crates/stepcore-rt      рантайм: машинки процессов, GfxSi
 crates/stepcore-gfx     программный gfx2d рендерер + PNG-кодек (ноль зависимостей)
 crates/stepcore-cli     бинарь `stepcore` (headless-хост)
 crates/stepcore-window  бинарь `stepcore-window` (winit + softbuffer desktop-хост)
-sdk/                    C-заголовки, step-core SDK, gfx2d SDK, libc-шим + crt0
-apps/hello-step, apps/breakout, apps/mandel, apps/kilo, apps/game2048
+sdk/                    C-заголовки, step-core SDK, gfx2d SDK, libc-шим + crt0, SDL 1.2-шим
+apps/hello-step, apps/breakout, apps/mandel, apps/kilo, apps/game2048, apps/spout
 dist/                   собранные .wasm + manifest.json
 scripts/e2e_gfx_window.sh   живой X11 e2e окна (xdotool клавиши + import скриншот)
 tests/conformance.sh    conformance уровня CLI
-docs/                   ABI, ARCH, BUDGETS, PROVENANCE, ADR, снимки, DEMO.txt
+docs/                   ABI, ARCH, BUDGETS, PROVENANCE, ADR, снимки, gifs, DEMO.txt
 tools/build-apps.sh     сборка clang -> wasm32
+tools/make_gif.py       последовательность PNG-кадров -> анимированный GIF (без зависимостей)
 ```
 
 ## Лицензия
 
 MIT (см. [LICENSE](LICENSE)). Вендоренные исходники приложений сохраняют свои лицензии:
-kilo — BSD-2-Clause (`apps/kilo/vendor/LICENSE`), 2048 — MIT (`apps/game2048/vendor/LICENSE`).
+kilo — BSD-2-Clause (`apps/kilo/vendor/LICENSE`), 2048 — MIT (`apps/game2048/vendor/LICENSE`),
+Spout — MIT (`apps/spout/vendor/license.txt`).

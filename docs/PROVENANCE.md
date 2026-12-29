@@ -22,9 +22,14 @@ the console part of stage 2 (§8, libc-shim and first rebuilds):
 |---|---|---|---|
 | kilo | https://github.com/antirez/kilo (`master/kilo.c`) | BSD-2-Clause (see `apps/kilo/vendor/LICENSE`) | text editor; POSIX personality, rebuilt from source with the libc-shim |
 | game2048 | https://github.com/mevdschee/2048.c (`master/2048.c`) | MIT (see `apps/game2048/vendor/LICENSE`) | terminal 2048 game; POSIX personality, rebuilt from source |
+| spout | https://github.com/alekmaul/spout (`spout.c`, `piece.c`, `piece.h`, `font.h`, `sintable.h`; game by Kuni, 2002) | MIT (see `apps/spout/vendor/license.txt`) | SDL 1.2 cave-flyer, 320×240 16-bpp; POSIX personality + SDL 1.2 shim over gfx2d; rebuilt from unmodified sources (a `-include apps/spout/compat.h` supplies the prototypes upstream code left implicit) |
 
 `hello-step`, `breakout` (a playable Breakout game) and `mandel` (a Mandelbrot viewer
 utility) are original, written for this repository against `docs/ABI.md §6` and §10 (gfx2d).
+
+The SDL 1.2 shim (`sdk/sdl-shim/`) is original to this repository; it implements the subset of
+the public SDL 1.2 API that Spout uses (video surface + flip, keyboard events, ticks/delay) on
+top of the POSIX syscall gate kinds 10..14 (`docs/ABI.md §7.1`). No SDL source is vendored.
 
 ## Open decisions left with the owner (map §14)
 

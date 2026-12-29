@@ -3,6 +3,10 @@
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+# On Windows (MSYS) native compilers cannot open /c/... paths; use C:/... form.
+if command -v cygpath >/dev/null 2>&1; then
+  ROOT="$(cygpath -m "$ROOT")"
+fi
 CC="${CC:-clang}"
 NM="${NM:-llvm-nm}"
 RES_INC="$("$CC" -print-resource-dir)/include"
@@ -22,6 +26,7 @@ COMMON=(
   -Wl,--no-entry
   -Wl,--export-memory
   -Wl,-z,stack-size=65536
+  -Wl,--strip-debug
 )
 
 echo "[build] hello-step (step-core, no libc, no imports)"
@@ -79,6 +84,23 @@ echo "[build] mandel (step-core, gfx2d)"
   -Wl,--max-memory=8388608 \
   -o "$OUT/mandel.wasm" \
   "$ROOT/apps/mandel/mandel.c"
+
+echo "[build] spout (posix, SDL 1.2 shim over gfx2d; upstream Kuni/alekmaul, unmodified)"
+"$CC" "${COMMON[@]}" \
+  -isystem "$ROOT/sdk/include" \
+  -I "$ROOT/sdk/include" \
+  -I "$ROOT/sdk/sdl-shim" \
+  -include "$ROOT/apps/spout/compat.h" \
+  -Wl,--export=_start \
+  -Wl,--export=sc_args_buf \
+  -Wl,--max-memory=16777216 \
+  -o "$OUT/spout.wasm" \
+  "$ROOT/sdk/libc-shim/crt0.c" \
+  "$ROOT/sdk/libc-shim/shim.c" \
+  "$ROOT/sdk/libc-shim/math.c" \
+  "$ROOT/sdk/sdl-shim/sdl.c" \
+  "$ROOT/apps/spout/vendor/piece.c" \
+  "$ROOT/apps/spout/vendor/spout.c"
 
 # Manifests (docs/ABI.md section 5). Unknown fields are rejected by the host,
 # so only the normative field set is emitted.
@@ -157,6 +179,21 @@ cat > "$OUT/mandel.manifest.json" <<'EOF'
 }
 EOF
 
+cat > "$OUT/spout.manifest.json" <<'EOF'
+{
+  "name": "spout",
+  "version": "0.1.0",
+  "abi": "1.0",
+  "personality": "posix",
+  "entry": "dist/spout.wasm",
+  "profiles": ["core", "gfx2d"],
+  "optional_profiles": [],
+  "allow_paths": ["."],
+  "allow_net": [],
+  "budget": { "mem_bytes": 16777216, "step_us": 16000 }
+}
+EOF
+
 # Hard check: step cores import nothing; posix apps import only sc.sys.
 if command -v "$NM" >/dev/null 2>&1; then
   for app in hello-step breakout mandel; do
@@ -166,7 +203,7 @@ if command -v "$NM" >/dev/null 2>&1; then
       exit 1
     fi
   done
-  for app in kilo game2048; do
+  for app in kilo game2048 spout; do
     undef="$("$NM" "$OUT/$app.wasm" | awk '$1 == "U" {print $2}')"
     if [ "$undef" != "sc_sys" ]; then
       echo "error: $app imports '$undef' (expected only sc_sys)" >&2
@@ -176,9 +213,9 @@ if command -v "$NM" >/dev/null 2>&1; then
 fi
 
 for f in "$OUT/hello-step.wasm" "$OUT/kilo.wasm" "$OUT/game2048.wasm" \
-         "$OUT/breakout.wasm" "$OUT/mandel.wasm" \
+         "$OUT/breakout.wasm" "$OUT/mandel.wasm" "$OUT/spout.wasm" \
          "$OUT/hello-step.manifest.json" "$OUT/kilo.manifest.json" \
          "$OUT/game2048.manifest.json" "$OUT/breakout.manifest.json" \
-         "$OUT/mandel.manifest.json"; do
+         "$OUT/mandel.manifest.json" "$OUT/spout.manifest.json"; do
   echo "[ok] $f ($(wc -c < "$f") bytes)"
 done

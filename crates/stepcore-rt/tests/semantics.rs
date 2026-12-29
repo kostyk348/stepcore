@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use stepcore_abi::{effect, input, Frame, Manifest, Personality, TraceLog, TraceRecord};
+use stepcore_abi::{effect, input, Frame, Manifest, Personality, TraceLog};
 use stepcore_rt::{HostConfig, Runtime, RuntimeOpts};
 
 const WASM: &[u8] = include_bytes!("fixtures/effects_probe.wasm");
@@ -60,7 +60,7 @@ fn logs_joined(rt: &Runtime) -> String {
     rt.host
         .logs
         .iter()
-        .map(|(_, m)| m.as_str())
+        .map(|(_, m)| m)
         .collect::<Vec<_>>()
         .join("|")
 }
@@ -127,17 +127,24 @@ fn tampered_trace_is_detected() {
     // Same structure, different payload ("emit:one" -> "emit:two" is same length):
     // produced effects differ by one byte in FS_WRITE payload -> replay must detect.
     let mut changed = 0;
-    for r in trace.records.iter_mut() {
-        if let TraceRecord::Input(bytes) = r {
-            if let Ok(f) = stepcore_abi::decode_frame(bytes) {
-                if f.kind == input::TEXT && f.payload == b"emit:one" {
-                    let mut nf = f.clone();
-                    nf.payload = b"emit:two".to_vec();
-                    *bytes = nf.encode();
-                    changed += 1;
-                    break;
-                }
-            }
+    for i in 0..trace.len() {
+        let (tag, bytes) = trace.record(i);
+        if tag != 1 {
+            continue;
+        }
+        let is_one = match stepcore_abi::decode_frame(bytes) {
+            Ok(f) => f.kind == input::TEXT && f.payload == b"emit:one",
+            Err(_) => false,
+        };
+        if is_one {
+            let (_, dst) = trace.record_mut(i);
+            let mut nf = stepcore_abi::decode_frame(dst).unwrap();
+            nf.payload = b"emit:two".to_vec();
+            let enc = nf.encode();
+            assert_eq!(enc.len(), dst.len(), "same-length tamper");
+            dst.copy_from_slice(&enc);
+            changed += 1;
+            break;
         }
     }
     assert_eq!(changed, 1, "test must tamper one input frame");

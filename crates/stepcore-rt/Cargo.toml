@@ -7,3 +7,6 @@ description = "StepCore runtime: process machine, effect semantics, capability p
 [dependencies]
 stepcore-abi = { path = "../stepcore-abi" }
 stepcore-wasm = { path = "../stepcore-wasm" }
+
+[dev-dependencies]
+stepcore-gfx = { path = "../stepcore-gfx" }

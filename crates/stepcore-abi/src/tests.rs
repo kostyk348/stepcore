@@ -1259,9 +1259,9 @@ fn trace_log_roundtrip_layout_and_digest() {
 
     let decoded = TraceLog::decode(&encoded).unwrap();
     assert_eq!(decoded, log);
-    assert_eq!(decoded.records.len(), 4);
-    assert_eq!(decoded.records[0], TraceRecord::Input(tick_bytes));
-    assert_eq!(decoded.records[1], TraceRecord::Effects(eff_bytes));
+    assert_eq!(decoded.len(), 4);
+    assert_eq!(decoded.record(0), (1, tick_bytes.as_slice()));
+    assert_eq!(decoded.record(1), (2, eff_bytes.as_slice()));
 
     // Digest is over the concatenation of all Effects record bytes only.
     let mut concat = Vec::new();
@@ -1303,8 +1303,8 @@ fn trace_log_decode_errors() {
     // record boundary yields a shorter valid trace.
     let mut boundaries = vec![5usize];
     let mut pos = 5;
-    for rec in &log.records {
-        let bytes = trace_record_bytes_for_test(rec);
+    for i in 0..log.len() {
+        let (_, bytes) = log.record(i);
         pos += 5 + bytes.len();
         boundaries.push(pos);
     }
@@ -1357,13 +1357,8 @@ fn trace_log_decode_errors() {
     empty_effects.extend_from_slice(&4u32.to_le_bytes());
     empty_effects.extend_from_slice(&0u32.to_le_bytes());
     let t = TraceLog::decode(&empty_effects).unwrap();
-    assert_eq!(t.records, vec![TraceRecord::Effects(vec![0, 0, 0, 0])]);
-}
-
-fn trace_record_bytes_for_test(rec: &TraceRecord) -> &[u8] {
-    match rec {
-        TraceRecord::Input(b) | TraceRecord::Effects(b) => b,
-    }
+    assert_eq!(t.len(), 1);
+    assert_eq!(t.record(0), (2, &[0u8, 0, 0, 0][..]));
 }
 
 // ---- property loop ---------------------------------------------------------
@@ -1522,7 +1517,7 @@ fn property_roundtrip_2000() {
                 }
                 let eb = encode_effects(&fs);
                 concat.extend_from_slice(&eb);
-                log.records.push(TraceRecord::Effects(eb));
+                log.push_effects_bytes(&eb);
             }
         }
         let encoded = log.encode();

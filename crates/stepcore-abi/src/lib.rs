@@ -253,6 +253,19 @@ impl Frame {
             payload,
         }
     }
+    /// Append the encoded frame (header + payload) to `out` in place.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let len = match u32::try_from(self.payload.len()) {
+            Ok(v) => v,
+            Err(_) => panic!("frame payload length {} exceeds u32", self.payload.len()),
+        };
+        out.reserve(FRAME_HEADER_LEN + self.payload.len());
+        out.extend_from_slice(&self.kind.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.req_id.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&self.payload);
+    }
     pub fn encode(&self) -> Vec<u8> {
         let len = match u32::try_from(self.payload.len()) {
             Ok(v) => v,
@@ -298,6 +311,151 @@ impl Frame {
         };
         Ok((frame, end))
     }
+}
+
+/// Borrowed view of one wire frame: the hot path parses frames straight out
+/// of the emitted buffer without copying payloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FrameRef<'a> {
+    pub kind: u16,
+    pub flags: u16,
+    pub req_id: u64,
+    pub payload: &'a [u8],
+}
+
+impl<'a> FrameRef<'a> {
+    /// Decode one frame from the head of `buf`; returns the frame and bytes consumed.
+    pub fn decode(buf: &'a [u8]) -> Result<(FrameRef<'a>, usize), AbiError> {
+        if buf.len() < FRAME_HEADER_LEN {
+            return Err(AbiError::new(format!(
+                "frame: truncated header: expected {} bytes, got {}",
+                FRAME_HEADER_LEN,
+                buf.len()
+            )));
+        }
+        let kind = read_u16(buf, 0);
+        let flags = read_u16(buf, 2);
+        let req_id = read_u64(buf, 4);
+        let payload_len = read_u32(buf, 12) as usize;
+        let end = match FRAME_HEADER_LEN.checked_add(payload_len) {
+            Some(v) => v,
+            None => return Err(AbiError::new("frame: payload_len overflow")),
+        };
+        if end > buf.len() {
+            return Err(AbiError::new(format!(
+                "frame: payload_len {} exceeds remaining {} bytes",
+                payload_len,
+                buf.len() - FRAME_HEADER_LEN
+            )));
+        }
+        Ok((
+            FrameRef {
+                kind,
+                flags,
+                req_id,
+                payload: &buf[FRAME_HEADER_LEN..end],
+            },
+            end,
+        ))
+    }
+    /// Append the encoded frame to `out`.
+    pub fn encode_into(&self, out: &mut Vec<u8>) {
+        let len = match u32::try_from(self.payload.len()) {
+            Ok(v) => v,
+            Err(_) => panic!("frame payload length {} exceeds u32", self.payload.len()),
+        };
+        out.extend_from_slice(&self.kind.to_le_bytes());
+        out.extend_from_slice(&self.flags.to_le_bytes());
+        out.extend_from_slice(&self.req_id.to_le_bytes());
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(self.payload);
+    }
+    pub fn to_frame(&self) -> Frame {
+        Frame {
+            kind: self.kind,
+            flags: self.flags,
+            req_id: self.req_id,
+            payload: self.payload.to_vec(),
+        }
+    }
+}
+
+/// Streaming decoder for an `effects_stream`: yields borrowed frames one at a
+/// time (no `Vec<Frame>` and no payload copies). After the loop call `finish()`
+/// to reject trailing bytes.
+pub struct EffectsView<'a> {
+    buf: &'a [u8],
+    pos: usize,
+    total: u32,
+    seen: u32,
+}
+
+impl<'a> EffectsView<'a> {
+    pub fn new(buf: &'a [u8]) -> Result<EffectsView<'a>, AbiError> {
+        if buf.len() < EFFECTS_COUNT_LEN {
+            return Err(AbiError::new(format!(
+                "effects_stream: truncated count: expected {} bytes, got {}",
+                EFFECTS_COUNT_LEN,
+                buf.len()
+            )));
+        }
+        let count = read_u32(buf, 0);
+        Ok(EffectsView {
+            buf,
+            pos: EFFECTS_COUNT_LEN,
+            total: count,
+            seen: 0,
+        })
+    }
+
+    pub fn count(&self) -> u32 {
+        self.total
+    }
+
+    /// Next effect frame, or `None` when the declared count is exhausted.
+    pub fn next(&mut self) -> Result<Option<FrameRef<'a>>, AbiError> {
+        if self.seen >= self.total {
+            return Ok(None);
+        }
+        if self.pos >= self.buf.len() {
+            return Err(AbiError::new(format!(
+                "effects_stream: count mismatch: declared {} effects, found {}",
+                self.total, self.seen
+            )));
+        }
+        let (frame, used) = FrameRef::decode(&self.buf[self.pos..]).map_err(|e| {
+            AbiError::new(format!(
+                "effects_stream: effect {}: {}",
+                self.seen, e.message
+            ))
+        })?;
+        self.pos += used;
+        self.seen += 1;
+        Ok(Some(frame))
+    }
+
+    /// Reject trailing bytes after the declared frames.
+    pub fn finish(self) -> Result<(), AbiError> {
+        if self.pos != self.buf.len() {
+            return Err(AbiError::new(format!(
+                "effects_stream: trailing bytes: {} unused bytes after {} effects",
+                self.buf.len() - self.pos,
+                self.total
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Re-encode `effects_stream` bytes from borrowed frames (used to keep an
+/// encoded effects stream in a guest buffer without rebuilding `Frame`s).
+pub fn encode_effects_ref(frames: &[FrameRef<'_>]) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.extend_from_slice(&(frames.len() as u32).to_le_bytes());
+    for f in frames {
+        f.encode_into(&mut out);
+    }
+    out
 }
 
 /// Serialize one frame (same as `Frame::encode`).
@@ -435,6 +593,12 @@ pub fn payload_io_err(code: u32, msg: &str) -> Vec<u8> {
 }
 
 pub fn parse_io_err(payload: &[u8]) -> Result<(u32, String), AbiError> {
+    let (code, msg) = parse_io_err_ref(payload)?;
+    Ok((code, msg.to_string()))
+}
+
+/// Borrowed `parse_io_err`: the message is a slice of `payload`.
+pub fn parse_io_err_ref(payload: &[u8]) -> Result<(u32, &str), AbiError> {
     at_least("io_err", payload, 4)?;
     let code = read_u32(payload, 0);
     if !(io_err::TIMEOUT..=io_err::BACKPRESSURE).contains(&code) {
@@ -443,7 +607,7 @@ pub fn parse_io_err(payload: &[u8]) -> Result<(u32, String), AbiError> {
             code
         )));
     }
-    let msg = utf8_str("io_err", &payload[4..])?.to_string();
+    let msg = utf8_str("io_err", &payload[4..])?;
     Ok((code, msg))
 }
 
@@ -487,9 +651,15 @@ pub fn payload_log(level: u8, msg: &str) -> Vec<u8> {
 }
 
 pub fn parse_log(payload: &[u8]) -> Result<(u8, String), AbiError> {
+    let (level, msg) = parse_log_ref(payload)?;
+    Ok((level, msg.to_string()))
+}
+
+/// Borrowed `parse_log`: no String allocation.
+pub fn parse_log_ref(payload: &[u8]) -> Result<(u8, &str), AbiError> {
     at_least("log", payload, 1)?;
     let level = payload[0];
-    let msg = utf8_str("log", &payload[1..])?.to_string();
+    let msg = utf8_str("log", &payload[1..])?;
     Ok((level, msg))
 }
 
@@ -505,6 +675,12 @@ pub fn payload_fs_read(path: &str, offset: u64, len: u32) -> Vec<u8> {
 }
 
 pub fn parse_fs_read(payload: &[u8]) -> Result<(String, u64, u32), AbiError> {
+    let (path, offset, len) = parse_fs_read_ref(payload)?;
+    Ok((path.to_string(), offset, len))
+}
+
+/// Borrowed `parse_fs_read`.
+pub fn parse_fs_read_ref(payload: &[u8]) -> Result<(&str, u64, u32), AbiError> {
     let path_len = {
         at_least("fs_read", payload, 2)?;
         read_u16(payload, 0) as usize
@@ -518,7 +694,7 @@ pub fn parse_fs_read(payload: &[u8]) -> Result<(String, u64, u32), AbiError> {
             payload.len()
         )));
     }
-    let path = utf8_str("fs_read", &payload[2..2 + path_len])?.to_string();
+    let path = utf8_str("fs_read", &payload[2..2 + path_len])?;
     let offset = read_u64(payload, 2 + path_len);
     let len = read_u32(payload, 2 + path_len + 8);
     Ok((path, offset, len))
@@ -536,9 +712,15 @@ pub fn payload_fs_write(path: &str, offset: u64, data: &[u8]) -> Vec<u8> {
 }
 
 pub fn parse_fs_write(payload: &[u8]) -> Result<(String, u64, Vec<u8>), AbiError> {
+    let (path, offset, data) = parse_fs_write_ref(payload)?;
+    Ok((path.to_string(), offset, data.to_vec()))
+}
+
+/// Borrowed `parse_fs_write` (no path String, no data copy).
+pub fn parse_fs_write_ref(payload: &[u8]) -> Result<(&str, u64, &[u8]), AbiError> {
     let (path, rest) = check_path_header("fs_write", payload, 8)?;
     let offset = read_u64(rest, 0);
-    Ok((path.to_string(), offset, rest[8..].to_vec()))
+    Ok((path, offset, &rest[8..]))
 }
 
 pub fn payload_fs_truncate(path: &str, size: u64) -> Vec<u8> {
@@ -551,6 +733,12 @@ pub fn payload_fs_truncate(path: &str, size: u64) -> Vec<u8> {
 }
 
 pub fn parse_fs_truncate(payload: &[u8]) -> Result<(String, u64), AbiError> {
+    let (path, size) = parse_fs_truncate_ref(payload)?;
+    Ok((path.to_string(), size))
+}
+
+/// Borrowed `parse_fs_truncate`.
+pub fn parse_fs_truncate_ref(payload: &[u8]) -> Result<(&str, u64), AbiError> {
     if payload.len() < 2 {
         return Err(AbiError::new("FS_TRUNCATE payload shorter than path_len"));
     }
@@ -563,8 +751,7 @@ pub fn parse_fs_truncate(payload: &[u8]) -> Result<(String, u64), AbiError> {
         )));
     }
     let path = std::str::from_utf8(&payload[2..2 + plen])
-        .map_err(|e| AbiError::new(format!("FS_TRUNCATE path utf8: {e}")))?
-        .to_string();
+        .map_err(|e| AbiError::new(format!("FS_TRUNCATE path utf8: {e}")))?;
     let mut b = [0u8; 8];
     b.copy_from_slice(&payload[2 + plen..2 + plen + 8]);
     Ok((path, u64::from_le_bytes(b)))
@@ -580,6 +767,12 @@ pub fn payload_fs_stat(path: &str) -> Vec<u8> {
 }
 
 pub fn parse_fs_stat(payload: &[u8]) -> Result<String, AbiError> {
+    let path = parse_fs_stat_ref(payload)?;
+    Ok(path.to_string())
+}
+
+/// Borrowed `parse_fs_stat`.
+pub fn parse_fs_stat_ref(payload: &[u8]) -> Result<&str, AbiError> {
     let (path, rest) = check_path_header("fs_stat", payload, 0)?;
     if !rest.is_empty() {
         return Err(AbiError::new(format!(
@@ -587,7 +780,7 @@ pub fn parse_fs_stat(payload: &[u8]) -> Result<String, AbiError> {
             rest.len()
         )));
     }
-    Ok(path.to_string())
+    Ok(path)
 }
 
 pub fn payload_fs_stat_reply(size: u64, kind: u8) -> Vec<u8> {
@@ -637,12 +830,18 @@ pub fn payload_stream_out(fd: u8, data: &[u8]) -> Vec<u8> {
 }
 
 pub fn parse_stream_out(payload: &[u8]) -> Result<(u8, Vec<u8>), AbiError> {
+    let (fd, data) = parse_stream_out_ref(payload)?;
+    Ok((fd, data.to_vec()))
+}
+
+/// Borrowed `parse_stream_out`.
+pub fn parse_stream_out_ref(payload: &[u8]) -> Result<(u8, &[u8]), AbiError> {
     at_least("stream_out", payload, 1)?;
     let fd = payload[0];
     if fd != 1 && fd != 2 {
         return Err(AbiError::new(format!("stream_out: invalid fd {}", fd)));
     }
-    Ok((fd, payload[1..].to_vec()))
+    Ok((fd, &payload[1..]))
 }
 
 pub fn payload_stream_in(fd: u8, max_len: u32) -> Vec<u8> {
@@ -1508,50 +1707,123 @@ fn json_string_array(items: &[String]) -> String {
 
 // ---- trace log -------------------------------------------------------------
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum TraceRecord {
-    /// Encoded input_frame bytes (as delivered to the process).
-    Input(Vec<u8>),
-    /// Encoded effects_stream bytes (as emitted by the process).
-    Effects(Vec<u8>),
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TraceRec {
+    /// 1 = input_frame, 2 = effects_stream.
+    tag: u8,
+    off: u32,
+    len: u32,
 }
 
+/// Trace log stored as one byte arena plus a record index. Appending a record
+/// copies the bytes straight into the arena (no per-record `Vec`), so a host
+/// records every input and effect stream without a heap allocation per step
+/// until the reserved arena capacity is exceeded (growth is amortized).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TraceLog {
-    pub records: Vec<TraceRecord>,
+    arena: Vec<u8>,
+    index: Vec<TraceRec>,
 }
 
 impl TraceLog {
+    /// Pre-size the arenas (warm-up for the allocation-free hot path).
+    pub fn with_capacity(arena_bytes: usize, records: usize) -> TraceLog {
+        TraceLog {
+            arena: Vec::with_capacity(arena_bytes),
+            index: Vec::with_capacity(records),
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.index.is_empty()
+    }
+
+    /// `(tag, bytes)` of record `i`: tag 1 = input frame, 2 = effects stream.
+    pub fn record(&self, i: usize) -> (u8, &[u8]) {
+        let r = self.index[i];
+        let start = r.off as usize;
+        (r.tag, &self.arena[start..start + r.len as usize])
+    }
+
+    /// Mutable bytes of record `i` (keeps the record length).
+    pub fn record_mut(&mut self, i: usize) -> (u8, &mut [u8]) {
+        let r = self.index[i];
+        let start = r.off as usize;
+        (r.tag, &mut self.arena[start..start + r.len as usize])
+    }
+
+    fn push_raw(&mut self, tag: u8, bytes: &[u8]) {
+        let off = self.arena.len();
+        self.arena.extend_from_slice(bytes);
+        self.index.push(TraceRec {
+            tag,
+            off: off as u32,
+            len: bytes.len() as u32,
+        });
+    }
+
+    /// Append one input frame (encoded in place into the arena).
     pub fn push_input(&mut self, frame: &Frame) {
-        self.records.push(TraceRecord::Input(frame.encode()));
+        let off = self.arena.len();
+        frame.encode_into(&mut self.arena);
+        self.index.push(TraceRec {
+            tag: 1,
+            off: off as u32,
+            len: (self.arena.len() - off) as u32,
+        });
     }
+
+    /// Append an already-encoded input_frame (no intermediate copy).
+    pub fn push_input_bytes(&mut self, encoded: &[u8]) {
+        self.push_raw(1, encoded);
+    }
+
+    /// Append an effects_stream built from owned frames (encoded in place).
     pub fn push_effects(&mut self, frames: &[Frame]) {
-        self.records
-            .push(TraceRecord::Effects(encode_effects(frames)));
+        let off = self.arena.len();
+        self.arena
+            .extend_from_slice(&(frames.len() as u32).to_le_bytes());
+        for f in frames {
+            f.encode_into(&mut self.arena);
+        }
+        self.index.push(TraceRec {
+            tag: 2,
+            off: off as u32,
+            len: (self.arena.len() - off) as u32,
+        });
     }
+
+    /// Append an already-encoded effects_stream (the bytes the guest produced).
+    pub fn push_effects_bytes(&mut self, encoded: &[u8]) {
+        self.push_raw(2, encoded);
+    }
+
     pub fn encode(&self) -> Vec<u8> {
         let mut total = 4 + 1;
-        for rec in &self.records {
-            total += 1 + 4 + trace_record_bytes(rec).len();
+        for r in &self.index {
+            total += 1 + 4 + r.len as usize;
         }
         let mut out = Vec::with_capacity(total);
         out.extend_from_slice(&TRACE_MAGIC);
         out.push(TRACE_VERSION);
-        for rec in &self.records {
-            let (tag, bytes) = match rec {
-                TraceRecord::Input(b) => (1u8, b),
-                TraceRecord::Effects(b) => (2u8, b),
-            };
+        for r in &self.index {
+            let start = r.off as usize;
+            let bytes = &self.arena[start..start + r.len as usize];
             let len = match u32::try_from(bytes.len()) {
                 Ok(v) => v,
                 Err(_) => panic!("trace record length {} exceeds u32", bytes.len()),
             };
-            out.push(tag);
+            out.push(r.tag);
             out.extend_from_slice(&len.to_le_bytes());
             out.extend_from_slice(bytes);
         }
         out
     }
+
     pub fn decode(buf: &[u8]) -> Result<TraceLog, AbiError> {
         if buf.len() < 5 {
             return Err(AbiError::new(format!(
@@ -1568,7 +1840,7 @@ impl TraceLog {
                 buf[4], TRACE_VERSION
             )));
         }
-        let mut records = Vec::new();
+        let mut log = TraceLog::with_capacity(buf.len(), 0);
         let mut pos = 5;
         while pos < buf.len() {
             if buf.len() - pos < 5 {
@@ -1593,19 +1865,19 @@ impl TraceLog {
                     buf.len() - start
                 )));
             }
-            let bytes = buf[start..end].to_vec();
+            let bytes = &buf[start..end];
             match tag {
                 1 => {
-                    decode_frame(&bytes).map_err(|e| {
+                    decode_frame(bytes).map_err(|e| {
                         AbiError::new(format!("trace: invalid input frame record: {}", e.message))
                     })?;
-                    records.push(TraceRecord::Input(bytes));
+                    log.push_raw(1, bytes);
                 }
                 2 => {
-                    decode_effects(&bytes).map_err(|e| {
+                    decode_effects(bytes).map_err(|e| {
                         AbiError::new(format!("trace: invalid effects record: {}", e.message))
                     })?;
-                    records.push(TraceRecord::Effects(bytes));
+                    log.push_raw(2, bytes);
                 }
                 other => {
                     return Err(AbiError::new(format!(
@@ -1616,23 +1888,19 @@ impl TraceLog {
             }
             pos = end;
         }
-        Ok(TraceLog { records })
+        Ok(log)
     }
+
     /// Concatenated Effects record bytes' FNV-1a 64 digest.
     pub fn effects_digest(&self) -> u64 {
         let mut h = FNV_OFFSET_BASIS;
-        for rec in &self.records {
-            if let TraceRecord::Effects(bytes) = rec {
-                h = fnv1a64_update(h, bytes);
+        for r in &self.index {
+            if r.tag == 2 {
+                let start = r.off as usize;
+                h = fnv1a64_update(h, &self.arena[start..start + r.len as usize]);
             }
         }
         h
-    }
-}
-
-fn trace_record_bytes(rec: &TraceRecord) -> &[u8] {
-    match rec {
-        TraceRecord::Input(b) | TraceRecord::Effects(b) => b,
     }
 }
 

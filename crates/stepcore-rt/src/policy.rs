@@ -4,6 +4,7 @@
 //! match one of `manifest.allow_paths`. Absolute paths, `..` components and
 //! NUL bytes are denied. Symlinks are resolved and must stay inside the root.
 
+use std::cell::RefCell;
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Component, Path, PathBuf};
@@ -13,7 +14,75 @@ use stepcore_abi::io_err;
 #[derive(Debug, Clone)]
 pub struct Policy {
     root: PathBuf,
-    allow_paths: Vec<String>,
+    /// allow_paths entries normalised to `a/b` form once at construction.
+    allow_norm: Vec<String>,
+    /// Reusable path buffers: resolving a capability path with no symlink
+    /// along it performs no heap allocation after warm-up.
+    scratch: RefCell<ResolveScratch>,
+}
+
+#[derive(Debug, Default, Clone)]
+struct ResolveScratch {
+    /// Normalised relative path (`a/b`, empty for the sandbox root).
+    rel: String,
+    /// root joined with `rel`.
+    full: PathBuf,
+    /// Probe buffer walked component by component for symlinks.
+    probe: PathBuf,
+    /// Canonical sandbox root, computed once.
+    canon_root: Option<PathBuf>,
+}
+
+/// Normalise a sandbox-relative path into `rel` (`a/b` form): reject empty,
+/// NUL, absolute and `..` paths; drop `.` components.
+fn normalize_into(path: &str, rel: &mut String) -> Result<(), PolicyError> {
+    rel.clear();
+    if path.is_empty() {
+        return Err(PolicyError::Denied("empty path".into()));
+    }
+    if path.contains('\0') {
+        return Err(PolicyError::Denied("path contains NUL".into()));
+    }
+    let mut any = false;
+    for c in Path::new(path).components() {
+        match c {
+            Component::Normal(s) => {
+                let s = s
+                    .to_str()
+                    .ok_or_else(|| PolicyError::Denied("non-utf8 path".into()))?;
+                if any {
+                    rel.push('/');
+                }
+                rel.push_str(s);
+                any = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(PolicyError::Denied("'..' is not allowed".into()));
+            }
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(PolicyError::Denied("absolute paths are not allowed".into()));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Normalise an allow_paths entry: trim leading `./`, split on `/`, drop empty
+/// and `.` segments. `""` means "the whole sandbox".
+fn normalize_allow(a: &str) -> String {
+    let a = a.trim_start_matches("./");
+    let mut out = String::new();
+    for seg in a.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push('/');
+        }
+        out.push_str(seg);
+    }
+    out
 }
 
 #[derive(Debug)]
@@ -29,44 +98,13 @@ impl std::fmt::Display for PolicyError {
     }
 }
 
-fn normalize_rel(path: &str) -> Result<Vec<String>, PolicyError> {
-    if path.is_empty() {
-        return Err(PolicyError::Denied("empty path".into()));
-    }
-    if path.contains('\0') {
-        return Err(PolicyError::Denied("path contains NUL".into()));
-    }
-    let p = Path::new(path);
-    let mut out = Vec::new();
-    for c in p.components() {
-        match c {
-            Component::Normal(s) => {
-                let s = s
-                    .to_str()
-                    .ok_or_else(|| PolicyError::Denied("non-utf8 path".into()))?;
-                out.push(s.to_string());
-            }
-            Component::CurDir => {}
-            Component::ParentDir => {
-                return Err(PolicyError::Denied("'..' is not allowed".into()));
-            }
-            Component::RootDir | Component::Prefix(_) => {
-                return Err(PolicyError::Denied("absolute paths are not allowed".into()));
-            }
-        }
-    }
-    if out.is_empty() {
-        // "." — the sandbox root itself (allowed for stat/listing only).
-        return Ok(out);
-    }
-    Ok(out)
-}
-
 impl Policy {
     pub fn new(root: impl Into<PathBuf>, allow_paths: Vec<String>) -> Policy {
+        let allow_norm = allow_paths.iter().map(|a| normalize_allow(a)).collect();
         Policy {
             root: root.into(),
-            allow_paths,
+            allow_norm,
+            scratch: RefCell::new(ResolveScratch::default()),
         }
     }
 
@@ -74,41 +112,74 @@ impl Policy {
         &self.root
     }
 
-    fn allowed_prefix(&self, parts: &[String]) -> bool {
-        for a in &self.allow_paths {
-            let a = a.trim_start_matches("./");
-            if a.is_empty() || a == "." {
+    /// `rel` (normalised `a/b`) inside one of the normalised allow_paths?
+    fn allowed_rel(&self, rel: &str) -> bool {
+        let rb = rel.as_bytes();
+        for a in &self.allow_norm {
+            if a.is_empty() {
                 return true;
             }
-            let ap: Vec<&str> = a
-                .split('/')
-                .filter(|s| !s.is_empty() && *s != ".")
-                .collect();
-            if ap.len() <= parts.len() && ap.iter().zip(parts.iter()).all(|(x, y)| x == y) {
-                return true;
+            let ab = a.as_bytes();
+            if rb.len() >= ab.len() && &rb[..ab.len()] == ab {
+                if rb.len() == ab.len() || rb[ab.len()] == b'/' {
+                    return true;
+                }
             }
         }
         false
     }
 
-    /// Check and resolve `path` into a host path inside the sandbox.
-    pub fn resolve(&self, path: &str) -> Result<PathBuf, PolicyError> {
-        let parts = normalize_rel(path)?;
-        if !self.allowed_prefix(&parts) {
+    /// Resolve `path` into the scratch buffers and verify containment.
+    /// `sc.rel` = normalised relative path, `sc.full` = root-joined host path.
+    /// Allocation-free while the scratch buffers fit, except when a symlink is
+    /// present along the path (then the canonicalising slow path runs).
+    fn prepare(&self, sc: &mut ResolveScratch, path: &str) -> Result<(), PolicyError> {
+        normalize_into(path, &mut sc.rel)?;
+        if !self.allowed_rel(&sc.rel) {
             return Err(PolicyError::Denied(format!(
                 "path '{path}' is outside allow_paths"
             )));
         }
-        let mut full = self.root.clone();
-        for p in &parts {
-            full.push(p);
+        sc.full.clear();
+        sc.full.push(&self.root);
+        if !sc.rel.is_empty() {
+            for comp in sc.rel.split('/') {
+                sc.full.push(comp);
+            }
         }
-        Ok(full)
-    }
-
-    fn check_inside_root(&self, resolved: &Path) -> Result<(), PolicyError> {
-        let root = fs::canonicalize(&self.root)
-            .map_err(|e| PolicyError::Denied(format!("sandbox root unavailable: {e}")))?;
+        if sc.canon_root.is_none() {
+            let c = fs::canonicalize(&self.root)
+                .map_err(|e| PolicyError::Denied(format!("sandbox root unavailable: {e}")))?;
+            sc.canon_root = Some(c);
+        }
+        if sc.rel.is_empty() {
+            return Ok(());
+        }
+        // Fast containment proof: walk the existing prefixes; if none of them
+        // is a symlink, the canonical child is the canonical root + rel.
+        let mut has_symlink = false;
+        sc.probe.clear();
+        sc.probe.push(&self.root);
+        for comp in sc.rel.split('/') {
+            sc.probe.push(comp);
+            match fs::symlink_metadata(&sc.probe) {
+                Ok(md) => {
+                    if md.file_type().is_symlink() {
+                        has_symlink = true;
+                        break;
+                    }
+                }
+                // The prefix does not exist: nothing deeper can exist either,
+                // so no symlink can be traversed.
+                Err(_) => break,
+            }
+        }
+        if !has_symlink {
+            return Ok(());
+        }
+        // Slow path (symlink present): canonicalise and re-check against root.
+        let root_c = sc.canon_root.as_ref().unwrap();
+        let resolved = &sc.full;
         let parent = resolved.parent().unwrap_or(resolved);
         let canon = if resolved.exists() {
             fs::canonicalize(resolved)
@@ -118,7 +189,7 @@ impl Policy {
                 .map_err(|e| PolicyError::Denied(format!("cannot resolve parent: {e}")))?;
             cp.join(resolved.file_name().unwrap_or_default())
         };
-        if !canon.starts_with(&root) {
+        if !canon.starts_with(root_c) {
             return Err(PolicyError::Denied(
                 "path escapes sandbox via symlink".into(),
             ));
@@ -126,11 +197,18 @@ impl Policy {
         Ok(())
     }
 
+    /// Check and resolve `path` into a host path inside the sandbox.
+    pub fn resolve(&self, path: &str) -> Result<PathBuf, PolicyError> {
+        let mut sc = self.scratch.borrow_mut();
+        self.prepare(&mut sc, path)?;
+        Ok(sc.full.clone())
+    }
+
     /// EFF_FS_READ. Returns the bytes actually read (0 = EOF), or an ABI io_err code.
     pub fn read(&self, path: &str, offset: u64, len: u32) -> Result<Vec<u8>, u32> {
-        let full = self.resolve(path).map_err(|_| io_err::DENIED)?;
-        self.check_inside_root(&full).map_err(|_| io_err::DENIED)?;
-        let mut f = match fs::File::open(&full) {
+        let mut sc = self.scratch.borrow_mut();
+        self.prepare(&mut sc, path).map_err(|_| io_err::DENIED)?;
+        let mut f = match fs::File::open(&sc.full) {
             Ok(f) => f,
             Err(e) => return Err(map_io(e)),
         };
@@ -152,20 +230,21 @@ impl Policy {
 
     /// EFF_FS_WRITE. Creates/extends the file; `offset == u64::MAX` means append.
     pub fn write(&self, path: &str, offset: u64, data: &[u8]) -> Result<u32, u32> {
-        let full = self.resolve(path).map_err(|_| io_err::DENIED)?;
-        if let Some(parent) = full.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(map_io)?;
+        let mut sc = self.scratch.borrow_mut();
+        self.prepare(&mut sc, path).map_err(|_| io_err::DENIED)?;
+        // Try the open first; only create missing parent directories on ENOENT
+        // (keeps the common case free of an extra metadata probe).
+        let mut f = match open_rw(&sc.full) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = sc.full.parent() {
+                    let p = parent.to_path_buf();
+                    fs::create_dir_all(&p).map_err(map_io)?;
+                }
+                open_rw(&sc.full).map_err(map_io)?
             }
-        }
-        self.check_inside_root(&full).map_err(|_| io_err::DENIED)?;
-        let mut f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .read(false)
-            .truncate(false)
-            .open(&full)
-            .map_err(map_io)?;
+            Err(e) => return Err(map_io(e)),
+        };
         if offset == u64::MAX {
             f.seek(SeekFrom::End(0)).map_err(map_io)?;
         } else {
@@ -185,31 +264,41 @@ impl Policy {
 
     /// EFF_FS_TRUNCATE. Creates the file if absent and sets its length.
     pub fn truncate(&self, path: &str, size: u64) -> Result<(), u32> {
-        let full = self.resolve(path).map_err(|_| io_err::DENIED)?;
-        if let Some(parent) = full.parent() {
-            if !parent.exists() {
-                fs::create_dir_all(parent).map_err(map_io)?;
+        let mut sc = self.scratch.borrow_mut();
+        self.prepare(&mut sc, path).map_err(|_| io_err::DENIED)?;
+        let f = match open_rw(&sc.full) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(parent) = sc.full.parent() {
+                    let p = parent.to_path_buf();
+                    fs::create_dir_all(&p).map_err(map_io)?;
+                }
+                open_rw(&sc.full).map_err(map_io)?
             }
-        }
-        self.check_inside_root(&full).map_err(|_| io_err::DENIED)?;
-        let f = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&full)
-            .map_err(map_io)?;
+            Err(e) => return Err(map_io(e)),
+        };
         f.set_len(size).map_err(map_io)?;
         Ok(())
     }
 
     /// EFF_FS_STAT. Returns (size, kind) where kind 1=file, 2=dir.
     pub fn stat(&self, path: &str) -> Result<(u64, u8), u32> {
-        let full = self.resolve(path).map_err(|_| io_err::DENIED)?;
-        self.check_inside_root(&full).map_err(|_| io_err::DENIED)?;
-        let md = fs::metadata(&full).map_err(map_io)?;
+        let mut sc = self.scratch.borrow_mut();
+        self.prepare(&mut sc, path).map_err(|_| io_err::DENIED)?;
+        let md = fs::metadata(&sc.full).map_err(map_io)?;
         let kind = if md.is_dir() { 2 } else { 1 };
         Ok((if md.is_dir() { 0 } else { md.len() }, kind))
     }
+}
+
+/// Open (create if absent, no truncate) for writing at an arbitrary offset.
+fn open_rw(full: &Path) -> std::io::Result<fs::File> {
+    OpenOptions::new()
+        .create(true)
+        .write(true)
+        .read(false)
+        .truncate(false)
+        .open(full)
 }
 
 fn map_io(e: std::io::Error) -> u32 {
