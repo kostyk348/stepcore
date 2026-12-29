@@ -213,6 +213,36 @@ else
   echo "SKIP aot checks (no C compiler found)"
 fi
 
+# --- 3d. Win98 host (x86 32-bit GDI) vs Rust runtime: pixel parity -------------
+ZIGBIN="${ZIG:-}"
+if [ -z "$ZIGBIN" ] && command -v zig >/dev/null 2>&1; then ZIGBIN="$(command -v zig)"; fi
+if [ -z "$ZIGBIN" ] && [ -x "../_tools/zig-x86_64-windows-0.17.1/zig.exe" ]; then ZIGBIN="../_tools/zig-x86_64-windows-0.17.1/zig.exe"; fi
+PYBIN="$(command -v python || true)"
+if [ -n "$ZIGBIN" ] && [ -n "$PYBIN" ]; then
+  cat > "$TMP/w98.script" <<'EOF2'
+tick 16
+tick 16
+key space
+tick 16
+key right
+tick 16
+key left
+tick 16
+tick 16
+EOF2
+  ZIG="$ZIGBIN" bash hosts/win98/build.sh dist/breakout.wasm "$TMP/breakout98.exe" > "$TMP/w98-build.out" 2>&1
+  check "win98 host: breakout.wasm -> aot C -> x86 GDI exe" $? "$(tail -3 "$TMP/w98-build.out")"
+  "$TMP/breakout98.exe" --selftest "$TMP/w98.script" "$TMP/w98.bmp" > "$TMP/w98-run.out" 2>&1
+  grep -q "fault=0" "$TMP/w98-run.out" && grep -q "exit=0" "$TMP/w98-run.out"
+  check "win98 host: selftest runs, exit 0, no fault" $? "$(cat "$TMP/w98-run.out")"
+  "$BIN" run dist/breakout.wasm --gfx --shot "$TMP/w98-cli.png" --script "$TMP/w98.script" --sandbox "$TMP/sb-w98" --json >/dev/null
+  "$PYBIN" hosts/win98/cmp_png_bmp.py "$TMP/w98-cli.png" "$TMP/w98.bmp" > "$TMP/w98-cmp.out" 2>&1
+  grep -q "diff_pixels=0 " "$TMP/w98-cmp.out"
+  check "win98 host: framebuffer pixel-identical to the Rust runtime" $? "$(cat "$TMP/w98-cmp.out")"
+else
+  echo "SKIP win98 host checks (need zig and python)"
+fi
+
 # --- 4. budget report --------------------------------------------------------
 "$BIN" budget dist/hello-step.wasm --script "$TMP/hello.script" --sandbox "$TMP/budget-hello" --json > "$TMP/budget.json"
 grep -q '"host_allocs_per_step"' "$TMP/budget.json"

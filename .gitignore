@@ -3,3 +3,7 @@
 *.sctrace
 /stepcore-demo-*
 .DS_Store
+
+# win98 host build output
+hosts/win98/build/
+win98/
