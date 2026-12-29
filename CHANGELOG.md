@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.6.0 — 2026-12-29
+
+AOT cache in `dist/aot/`, automatic native pickup, parity on all six apps, `budget --aot` (issue #4).
+
+- **AOT cache & metadata** — `stepcore aot <wasm> --cache DIR [--check]` builds
+  `DIR/<stem>.<ext>` (`.so`/`.dll`/`.dylib`) plus a metadata sidecar `<image>.aot`: wasm
+  FNV-1a 64 hash, byte length and the transpiler version
+  (`stepcore_wasm::aot::AOT_VERSION = "1"`). A fresh image (sidecar matches the wasm and the
+  transpiler version) is skipped (`up to date ... skipped`); `--check` verifies without
+  building. `--build NAME` without an extension gets the platform extension; `--build` also
+  writes the sidecar.
+- **Cache build script** — `tools/build-aot.sh [DIR]` (default `dist/aot`); `tools/build-apps.sh
+  --aot` builds the apps and then the cache. `dist/aot/` with Linux x86_64 images for all six
+  apps (hello-step 25 KB, breakout 33 KB, mandel 29 KB, game2048 96 KB, spout 109 KB, kilo
+  125 KB) is committed so a fresh clone runs native without a compiler; other platforms rebuild
+  with `tools/build-aot.sh`.
+- **Auto-pickup** — `run`, `replay` and `budget` look for `<wasm dir>/aot/<stem>.<ext>`; the
+  image is used only when its `.aot` metadata matches the wasm hash + transpiler version.
+  `--aot FILE` stays for an explicit image; `--no-aot` or `STEPCORE_AOT=0` forces the
+  interpreter. An auto-picked image that fails to load (foreign libc, corrupt file) prints a
+  warning and falls back to the interpreter instead of failing the run.
+- **Native engine allocation fix** — `NativeInstance::call_into` copied the export's result
+  type list (`Vec` clone) on every call; the descriptor is now `Copy` with an inline result
+  array, so the native engine is steady-state zero-alloc too (`budget`: 0.000 allocs/step for
+  hello-step and breakout).
+- **`budget --aot` / `--no-aot`**; `run`/`replay`/`budget` JSON report
+  `"engine":"native"|"interp"` and `"aot_lib"`. Measured (Linux x86_64, 3 runs, see
+  `docs/BUDGETS.md`): kilo 33.3→4.8 ms (6.9×), 2048 64.2→4.4 ms (14.8×), spout 11.6 s→0.59 s
+  (19.7×), breakout 15.5→10.1 ms (1.5×), mandel 975 ms→33 ms (29.5×), hello-step 51 steps
+  2.9→2.4 ms wall, step mean 6.7→1.8 µs (p50 6.1→0.16 µs). Effect-stream digests and PNG
+  snapshots are identical in every case; replay on the native engine matches the interpreter.
+- **Tests** — **132 Rust tests** (was 127): `crates/stepcore-cli/tests/aot_cache.rs` (3:
+  auto-pickup + flags + replay; stale metadata / corrupt image fallback; cache skip + rebuild
+  on hash mismatch) and `crates/stepcore-rt/tests/aot.rs` (+1 cached-image parity test); the rt
+  AOT tests prefer the committed cache and need no C compiler when it is valid.
+  `tests/conformance.sh`: **72 passed, 3 failed** — the new AOT section adds cache metadata
+  checks, interpreter/native parity + native replay for all six apps (digest, PNG),
+  stale-metadata and corrupt-image fallbacks, `--no-aot`/`STEPCORE_AOT=0`, `budget --aot`. The
+  3 failures are the Win98-host checks: `hosts/win98/{build.sh,sc98_host.c,cmp_png_bmp.py}`
+  are referenced by `docs/VM.md` and `tests/conformance.sh` but absent from the repository
+  (reported in issue #1).
+
 ## 0.5.0 — 2026-12-29
 
 Native AOT backend: wasm -> C transpiler and a shared-library engine (`--aot`). Spout 11× faster.

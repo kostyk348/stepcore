@@ -1,0 +1,4 @@
+# stepcore AOT cache metadata (image corresponds to this wasm)
+wasm_fnv1a64=521982f891c26667
+wasm_bytes=43262
+transpiler=1

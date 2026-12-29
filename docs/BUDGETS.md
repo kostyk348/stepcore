@@ -93,3 +93,35 @@ Notes:
 | parser fuzz (`stepcore-wasm` tests) | 60,000 random/mutated wasm buffers, 0 panics |
 | wire/JSON fuzz (`stepcore-abi` tests) | 100,000 random buffers, 0 panics |
 | PNG decode tests (`stepcore-gfx` tests) | truncated/random input returns Err, no panics |
+
+## 0.6.0 — AOT cache, auto-pickup, parity on all six apps (issue #4)
+
+Linux x86_64 (AMD Ryzen 7 7840HS), release build, `stepcore budget --runs 3`, interpreter
+(`--no-aot`) vs native (`dist/aot/<app>.so`, auto-picked). Wall = 3 runs total. Scenes:
+hello 8 ticks; kilo edit+save+quit; 2048 moves+q; spout `enter,a,eof`; breakout 5 ticks 3
+keys; mandel tick/right/+/q. Every scenario has an identical effect-stream digest and (for
+gfx apps) byte-identical PNG in both engines (conformance checks that on every run).
+
+| app | module | image | interp wall | native wall | speedup | interp step mean/p50 | native step mean/p50 | steady allocs/step (i / n) |
+|---|---|---|---|---|---|---|---|---|
+| hello-step (51 steps) | 4,132 B | 25,016 B | 2.90 ms | 2.35 ms | 1.2× | 6.65 / 6.08 µs | 1.83 / 0.16 µs | 0 / 0 |
+| kilo (posix) | 45,885 B | 125,480 B | 33.26 ms | 4.84 ms | 6.9× | — | — | — |
+| game2048 (posix) | 32,065 B | 95,784 B | 64.21 ms | 4.35 ms | 14.8× | — | — | — |
+| spout (posix+gfx) | 41,488 B | 108,968 B | 11,588 ms | 588 ms | 19.7× | — | — | — |
+| breakout (step+gfx) | 7,025 B | 33,376 B | 15.46 ms | 10.05 ms | 1.5× | 169.3 / 24.7 µs | 3.17 / 0.95 µs | 0 / 0 |
+| mandel (step+gfx) | 6,101 B | 29,224 B | 974.7 ms | 33.0 ms | 29.5× | 35.3 ms / 24.8 µs | 0.49 ms / 0.73 µs | 6 / 6 (over 27 steps) |
+
+Notes:
+- hello-step is too small for wall time to mean anything (startup dominates); its per-step
+  time drops 8× in mean and 25× at p50.
+- breakout is dominated by the software gfx renderer (presented frames), so the native gain
+  shows in the step time, not in the wall.
+- mandel's 6 steady-state host allocations in 27 steps occur in both engines (log/trace arena
+  growth while the frame is being re-uploaded); not zero and not an engine difference.
+- Native engine allocation fix in this release: `NativeInstance::call_into` no longer clones
+  the export's result-type `Vec` per call (descriptor is `Copy`), which is why native steady
+  allocations are 0 for hello-step and breakout.
+- AOT images are platform-specific and committed for Linux x86_64 only; on other platforms
+  `tools/build-aot.sh` rebuilds them (the metadata sidecar's transpiler version + wasm hash
+  decides whether an image is reused). An image that fails to load falls back to the
+  interpreter with a warning.

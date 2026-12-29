@@ -32,10 +32,46 @@ PASS spout: PNG snapshot written
 PASS spout: two runs produce byte-identical PNG (determinism)
 PASS spout: trace replay MATCH
 PASS spout: replay reproduces byte-identical PNG snapshot
+PASS aot cache: hello-step image metadata matches wasm hash + transpiler version
+PASS aot cache: kilo image metadata matches wasm hash + transpiler version
+PASS aot cache: game2048 image metadata matches wasm hash + transpiler version
+PASS aot cache: breakout image metadata matches wasm hash + transpiler version
+PASS aot cache: mandel image metadata matches wasm hash + transpiler version
+PASS aot cache: spout image metadata matches wasm hash + transpiler version
+PASS aot parity: hello-step auto-picked the cached image (native engine)
+PASS aot parity: hello-step effect digest + fault equal to the interpreter (b0951ab25cd8661d)
+PASS aot parity: hello-step replay on the native engine MATCH
+PASS aot parity: kilo auto-picked the cached image (native engine)
+PASS aot parity: kilo effect digest + fault equal to the interpreter (339ce070f876acf5)
+PASS aot parity: kilo replay on the native engine MATCH
+PASS aot parity: game2048 auto-picked the cached image (native engine)
+PASS aot parity: game2048 effect digest + fault equal to the interpreter (ee062df672d8fdc0)
+PASS aot parity: game2048 replay on the native engine MATCH
+PASS aot parity: breakout auto-picked the cached image (native engine)
+PASS aot parity: breakout effect digest + fault equal to the interpreter (0134977eb43b4946)
+PASS aot parity: breakout PNG snapshot byte-identical (interp vs native)
+PASS aot parity: breakout replay on the native engine MATCH + identical PNG
+PASS aot parity: mandel auto-picked the cached image (native engine)
+PASS aot parity: mandel effect digest + fault equal to the interpreter (5e8bb7ba03e7ecc8)
+PASS aot parity: mandel PNG snapshot byte-identical (interp vs native)
+PASS aot parity: mandel replay on the native engine MATCH + identical PNG
+PASS aot parity: spout auto-picked the cached image (native engine)
+PASS aot parity: spout effect digest + fault equal to the interpreter (6d02c7c95da406e5)
+PASS aot parity: spout PNG snapshot byte-identical (interp vs native)
+PASS aot parity: spout replay on the native engine MATCH + identical PNG
+PASS aot cache: image metadata of another wasm -> interpreter
+PASS aot cache: corrupt image falls back to the interpreter with a warning
+PASS aot: --no-aot forces the interpreter
+PASS aot: STEPCORE_AOT=0 disables auto-pickup
+PASS aot: budget --aot runs the native engine
+PASS aot: budget --no-aot runs the interpreter
 PASS aot: spout transpiled to C and compiled
 PASS aot: spout exits 0 on the native engine
 PASS aot: effect stream digest equals the interpreter (6d02c7c95da406e5)
 PASS aot: PNG snapshot byte-identical to the interpreter
+FAIL win98 host: breakout.wasm -> aot C -> x86 GDI exe (bash: hosts/win98/build.sh: No such file or directory)
+FAIL win98 host: selftest runs, exit 0, no fault (tests/conformance.sh: line 343: /home/lain/.hermes/profiles/forgessa/cache/scratch/tmp.bGNPGk8tSs/breakout98.exe: No such file or directory)
+FAIL win98 host: framebuffer pixel-identical to the Rust runtime (/home/lain/.hermes/installs/c3ea03011fdd9ed5/environments/cfb478f42b774a159677cbd3731b764c/venv/bin/python: can't open file '/home/lain/.hermes/profiles/forgessa/workspace/repos/stepcore/hosts/win98/cmp_png_bmp.py': [Errno 2] No such file or directory)
 PASS budget report JSON generated
 ---
-39 passed, 0 failed
+72 passed, 3 failed

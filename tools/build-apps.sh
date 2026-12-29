@@ -7,6 +7,14 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 if command -v cygpath >/dev/null 2>&1; then
   ROOT="$(cygpath -m "$ROOT")"
 fi
+BUILD_AOT=0
+for a in "$@"; do
+  case "$a" in
+    --aot) BUILD_AOT=1 ;;
+    *) echo "usage: tools/build-apps.sh [--aot]   (--aot also builds the dist/aot cache)" >&2; exit 2 ;;
+  esac
+done
+
 CC="${CC:-clang}"
 NM="${NM:-llvm-nm}"
 RES_INC="$("$CC" -print-resource-dir)/include"
@@ -219,3 +227,8 @@ for f in "$OUT/hello-step.wasm" "$OUT/kilo.wasm" "$OUT/game2048.wasm" \
          "$OUT/mandel.manifest.json" "$OUT/spout.manifest.json"; do
   echo "[ok] $f ($(wc -c < "$f") bytes)"
 done
+
+if [ "$BUILD_AOT" = 1 ]; then
+  echo "[build] AOT cache (dist/aot)"
+  STEPCORE_BIN="${STEPCORE_BIN:-}" bash "$ROOT/tools/build-aot.sh" "$OUT/aot"
+fi

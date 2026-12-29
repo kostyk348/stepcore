@@ -58,6 +58,42 @@ fn lib_ext() -> &'static str {
     ".so"
 }
 
+/// A cached image from `dist/aot/` (built by `tools/build-aot.sh`), used when
+/// its `<image>.aot` metadata matches `wasm` (FNV-1a 64 hash + length) and the
+/// current transpiler version. Lets `cargo test` run without a C compiler.
+fn cached_image(name: &str, wasm: &[u8]) -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../dist/aot");
+    let img = root.join(format!("{}{}", name, lib_ext()));
+    if !img.is_file() {
+        return None;
+    }
+    let meta = std::fs::read_to_string(format!("{}.aot", img.display())).ok()?;
+    let (mut hash, mut bytes, mut ver) = (None::<String>, None::<usize>, None::<String>);
+    for line in meta.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "wasm_fnv1a64" => hash = Some(v.trim().to_string()),
+                "wasm_bytes" => bytes = v.trim().parse::<usize>().ok(),
+                "transpiler" => ver = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    let hex = stepcore_abi::hex64(stepcore_abi::digest64(wasm));
+    if hash.as_deref() == Some(hex.as_str())
+        && bytes == Some(wasm.len())
+        && ver.as_deref() == Some(stepcore_wasm::aot::AOT_VERSION)
+    {
+        Some(img)
+    } else {
+        None
+    }
+}
+
 fn build_image(wasm: &[u8], dir: &Path, name: &str) -> Option<PathBuf> {
     let cc = find_cc()?;
     let module = Module::parse(wasm).ok()?;
@@ -143,10 +179,10 @@ fn run_hello(
 fn aot_hello_step_matches_interpreter() {
     let dir = tmp("hello");
     let wasm = include_bytes!("../../../dist/hello-step.wasm");
-    let lib = match build_image(wasm, &dir, "hello") {
+    let lib = match cached_image("hello-step", wasm).or_else(|| build_image(wasm, &dir, "hello")) {
         Some(l) => l,
         None => {
-            eprintln!("AOT test skipped: no working C compiler");
+            eprintln!("AOT test skipped: no dist/aot cache and no working C compiler");
             return;
         }
     };
@@ -201,10 +237,10 @@ fn run_kilo(sb: &Path, aot: Option<&Path>) -> (Option<i32>, Option<String>, u64,
 fn aot_kilo_posix_fibers_match_interpreter() {
     let dir = tmp("kilo");
     let wasm = include_bytes!("../../../dist/kilo.wasm");
-    let lib = match build_image(wasm, &dir, "kilo") {
+    let lib = match cached_image("kilo", wasm).or_else(|| build_image(wasm, &dir, "kilo")) {
         Some(l) => l,
         None => {
-            eprintln!("AOT test skipped: no working C compiler");
+            eprintln!("AOT test skipped: no dist/aot cache and no working C compiler");
             return;
         }
     };
@@ -217,5 +253,32 @@ fn aot_kilo_posix_fibers_match_interpreter() {
     assert_eq!(c1, "line1\nline2\nhello\n");
     assert_eq!(c1, c2);
     assert_eq!(d1, d2, "kilo effect stream digest must match");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The committed cache image (when present and its metadata matches) must be
+/// loadable and produce the same run as the interpreter — with no compiler.
+#[test]
+fn aot_cache_image_loads_and_matches() {
+    let wasm = include_bytes!("../../../dist/hello-step.wasm");
+    let lib = match cached_image("hello-step", wasm) {
+        Some(l) => l,
+        None => {
+            eprintln!(
+                "AOT cache test skipped: dist/aot/hello-step{} missing or stale",
+                lib_ext()
+            );
+            return;
+        }
+    };
+    let dir = tmp("cache");
+    let (l1, d1, e1, f1, s1) = run_hello(&dir.join("interp"), None);
+    let (l2, d2, e2, f2, s2) = run_hello(&dir.join("aot"), Some(&lib));
+    assert_eq!(f1, None);
+    assert_eq!(f2, None);
+    assert_eq!(l1, l2);
+    assert_eq!(d1, d2, "cached AOT image digest must match the interpreter");
+    assert_eq!(e1, e2);
+    assert_eq!(s1, s2);
     let _ = std::fs::remove_dir_all(&dir);
 }

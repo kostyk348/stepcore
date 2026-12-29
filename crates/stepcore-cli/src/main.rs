@@ -55,8 +55,123 @@ fn allocs() -> u64 {
 static SHOT_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static SHOT_N: AtomicU64 = AtomicU64::new(0);
 
-/// `--aot FILE`: native AOT image (shared library) built by `stepcore aot --build`.
-static AOT_LIB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+// ---- AOT cache / selection --------------------------------------------------
+
+/// AOT selection: default = auto (use `<wasm dir>/aot/<stem>.<ext>` when its
+/// metadata matches the wasm hash and transpiler version), `--aot FILE` =
+/// explicit image, `--no-aot` (or `STEPCORE_AOT=0`) = interpreter only.
+#[derive(Debug, Clone)]
+enum AotMode {
+    Auto,
+    Explicit(String),
+    Off,
+}
+
+static AOT_MODE: std::sync::OnceLock<AotMode> = std::sync::OnceLock::new();
+
+fn aot_mode() -> AotMode {
+    if let Some(m) = AOT_MODE.get() {
+        return m.clone();
+    }
+    let off = std::env::var("STEPCORE_AOT")
+        .map(|v| {
+            let v = v.trim().to_ascii_lowercase();
+            v == "0" || v == "off" || v == "false" || v == "no"
+        })
+        .unwrap_or(false);
+    if off {
+        AotMode::Off
+    } else {
+        AotMode::Auto
+    }
+}
+
+fn set_aot_mode(m: AotMode) {
+    let _ = AOT_MODE.set(m);
+}
+
+#[cfg(target_os = "windows")]
+fn aot_ext() -> &'static str {
+    ".dll"
+}
+#[cfg(target_os = "macos")]
+fn aot_ext() -> &'static str {
+    ".dylib"
+}
+#[cfg(not(any(target_os = "windows", target_os = "macos")))]
+fn aot_ext() -> &'static str {
+    ".so"
+}
+
+/// Metadata sidecar of a cached AOT image: `<image>.aot`.
+fn aot_meta_path(img: &Path) -> PathBuf {
+    let mut s = img.as_os_str().to_os_string();
+    s.push(".aot");
+    PathBuf::from(s)
+}
+
+fn aot_meta_text(wasm: &[u8]) -> String {
+    format!(
+        "# stepcore AOT cache metadata (image corresponds to this wasm)\nwasm_fnv1a64={}\nwasm_bytes={}\ntranspiler={}\n",
+        stepcore_abi::hex64(stepcore_abi::digest64(wasm)),
+        wasm.len(),
+        stepcore_wasm::aot::AOT_VERSION
+    )
+}
+
+fn write_aot_meta(img: &Path, wasm: &[u8]) -> Result<(), String> {
+    fs::write(aot_meta_path(img), aot_meta_text(wasm))
+        .map_err(|e| format!("cannot write metadata for {}: {}", img.display(), e))
+}
+
+/// True when `img` exists and its sidecar matches `wasm` (FNV-1a 64 hash and
+/// length) and the current transpiler version.
+fn aot_meta_valid(img: &Path, wasm: &[u8]) -> bool {
+    if !img.is_file() {
+        return false;
+    }
+    let meta = match fs::read_to_string(aot_meta_path(img)) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let (mut hash, mut bytes, mut ver) = (None::<String>, None::<usize>, None::<String>);
+    for line in meta.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "wasm_fnv1a64" => hash = Some(v.trim().to_string()),
+                "wasm_bytes" => bytes = v.trim().parse::<usize>().ok(),
+                "transpiler" => ver = Some(v.trim().to_string()),
+                _ => {}
+            }
+        }
+    }
+    let hex = stepcore_abi::hex64(stepcore_abi::digest64(wasm));
+    hash.as_deref() == Some(hex.as_str())
+        && bytes == Some(wasm.len())
+        && ver.as_deref() == Some(stepcore_wasm::aot::AOT_VERSION)
+}
+
+/// Resolve the AOT image to use for `app`, if any.
+fn resolve_aot_for(app: &App) -> Option<String> {
+    match aot_mode() {
+        AotMode::Off => None,
+        AotMode::Explicit(p) => Some(p),
+        AotMode::Auto => {
+            let dir = app.wasm_path.parent()?.join("aot");
+            let stem = app.wasm_path.file_stem()?.to_str()?;
+            let img = dir.join(format!("{}{}", stem, aot_ext()));
+            if aot_meta_valid(&img, &app.wasm) {
+                Some(img.to_string_lossy().into_owned())
+            } else {
+                None
+            }
+        }
+    }
+}
 
 /// Headless gfx2d sink: a shared software renderer the CLI snapshots after the run.
 struct HeadlessGfx {
@@ -117,6 +232,8 @@ fn write_png(path: &str, fb: &Framebuffer) -> Result<(), String> {
 struct App {
     manifest: Manifest,
     wasm: Vec<u8>,
+    /// Path of the module file the bytes came from (for the `aot/` cache lookup).
+    wasm_path: PathBuf,
     #[allow(dead_code)]
     base_dir: PathBuf,
 }
@@ -154,6 +271,7 @@ fn load_app(path: &str) -> Result<App, String> {
     Ok(App {
         manifest,
         wasm,
+        wasm_path,
         base_dir,
     })
 }
@@ -183,6 +301,9 @@ struct RunOut {
     gfx_enabled: bool,
     frames_presented: u64,
     presented: Option<Framebuffer>,
+    /// "native" when the AOT image ran, "interp" for the Wasm interpreter.
+    engine: &'static str,
+    aot_lib: Option<String>,
 }
 
 fn run_script(
@@ -210,10 +331,31 @@ fn run_script(
     opts.args = args;
     opts.max_ops = max_ops;
     opts.host = cfg;
-    opts.aot = AOT_LIB.get().cloned();
+    let mut aot_lib = resolve_aot_for(app);
+    opts.aot = aot_lib.clone();
 
     let t_wall = std::time::Instant::now();
-    let mut rt = Runtime::new(&app.manifest, &app.wasm, opts).map_err(|e| e.to_string())?;
+    let mut rt = match Runtime::new(&app.manifest, &app.wasm, opts.clone()) {
+        Ok(rt) => rt,
+        Err(e) => {
+            // An auto-picked image that fails to load (stale build, foreign
+            // libc) must not fail the run: warn and fall back to the interpreter.
+            let auto = matches!(aot_mode(), AotMode::Auto);
+            if auto && aot_lib.is_some() && e.to_string().contains("AOT:") {
+                eprintln!(
+                    "warning: AOT image {} failed to load ({}); falling back to the interpreter",
+                    aot_lib.as_deref().unwrap_or(""),
+                    e
+                );
+                let mut o2 = opts.clone();
+                o2.aot = None;
+                aot_lib = None;
+                Runtime::new(&app.manifest, &app.wasm, o2).map_err(|e| e.to_string())?
+            } else {
+                return Err(e.to_string());
+            }
+        }
+    };
     let gfx_renderer: Option<Rc<RefCell<Renderer>>> = gfx_size.map(|(w, h)| {
         let r = Rc::new(RefCell::new(Renderer::new(w, h)));
         rt.attach_gfx(Box::new(HeadlessGfx {
@@ -338,6 +480,12 @@ fn run_script(
         presented: gfx_renderer
             .as_ref()
             .and_then(|r| r.borrow().last_presented().cloned()),
+        engine: if aot_lib.is_some() {
+            "native"
+        } else {
+            "interp"
+        },
+        aot_lib,
     };
     out.screen = scr.snapshot();
     Ok(out)
@@ -365,7 +513,7 @@ fn print_out_json(o: &RunOut) {
         .map(|(l, m)| format!("{{\"level\":{},\"msg\":\"{}\"}}", l, esc(m)))
         .collect();
     println!(
-        "{{\"exit\":{},\"fault\":{},\"steps\":{},\"effects\":{},\"logs\":[{}],\"stdout_bytes\":{},\"stderr_bytes\":{},\"trace_digest\":\"{}\",\"screen\":\"{}\",\"waiting_stdin\":{},\"gfx\":{},\"frames_presented\":{}}}",
+        "{{\"exit\":{},\"fault\":{},\"steps\":{},\"effects\":{},\"logs\":[{}],\"stdout_bytes\":{},\"stderr_bytes\":{},\"trace_digest\":\"{}\",\"screen\":\"{}\",\"waiting_stdin\":{},\"gfx\":{},\"frames_presented\":{},\"engine\":\"{}\",\"aot_lib\":{}}}",
         o.exit.map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
         o.fault.as_ref().map(|f| format!("\"{}\"", esc(f))).unwrap_or_else(|| "null".into()),
         o.steps,
@@ -377,7 +525,12 @@ fn print_out_json(o: &RunOut) {
         esc(&o.screen),
         o.waiting_stdin,
         o.gfx_enabled,
-        o.frames_presented
+        o.frames_presented,
+        o.engine,
+        o.aot_lib
+            .as_ref()
+            .map(|p| format!("\"{}\"", esc(p)))
+            .unwrap_or_else(|| "null".into())
     );
 }
 
@@ -434,6 +587,17 @@ fn cmd_budget(args: &[String]) -> i32 {
                 }
             }
             "--json" => json = true,
+            "--no-aot" => set_aot_mode(AotMode::Off),
+            "--aot" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => set_aot_mode(AotMode::Explicit(v.clone())),
+                    None => {
+                        eprintln!("--aot needs a FILE");
+                        return 2;
+                    }
+                }
+            }
             "--gfx" => gfx_size = Some((640, 480)),
             "--gfx-size" => {
                 i += 1;
@@ -461,7 +625,7 @@ fn cmd_budget(args: &[String]) -> i32 {
         Some(p) => p,
         None => {
             eprintln!(
-                "usage: stepcore budget <app> --script FILE [--sandbox DIR] [--runs N] [--json]"
+                "usage: stepcore budget <app> --script FILE [--sandbox DIR] [--runs N] [--json] [--gfx [--gfx-size WxH]] [--aot LIB | --no-aot]"
             );
             return 2;
         }
@@ -498,6 +662,8 @@ fn cmd_budget(args: &[String]) -> i32 {
     let mut mem_peak = 0u32;
     let mut exit = None;
     let mut fault: Option<String> = None;
+    let mut engine = "interp";
+    let mut aot_lib: Option<String> = None;
     for r in 0..runs {
         let run_sandbox = if runs > 1 {
             tmp_root.join(format!("sandbox-{}", r))
@@ -525,6 +691,8 @@ fn cmd_budget(args: &[String]) -> i32 {
                 mem_peak = mem_peak.max(o.memory_peak_pages);
                 exit = o.exit;
                 fault = o.fault;
+                engine = o.engine;
+                aot_lib = o.aot_lib.clone();
             }
             Err(e) => {
                 eprintln!("error: {}", e);
@@ -555,7 +723,7 @@ fn cmd_budget(args: &[String]) -> i32 {
     let module_size = app.wasm.len();
     if json {
         println!(
-            "{{\"app\":\"{}\",\"runs\":{},\"module_bytes\":{},\"steps\":{},\"effects\":{},\"step_us\":{{\"mean\":{:.3},\"p50\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\"host_allocs\":{},\"host_allocs_per_step\":{:.3},\"host_allocs_steady\":{},\"host_allocs_steady_steps\":{},\"host_allocs_steady_per_step\":{:.3},\"guest_mem_peak_pages\":{},\"guest_mem_peak_bytes\":{},\"rss_kb\":{},\"wall_ms\":{:.2},\"exit\":{},\"fault\":{}}}",
+            "{{\"app\":\"{}\",\"runs\":{},\"module_bytes\":{},\"steps\":{},\"effects\":{},\"step_us\":{{\"mean\":{:.3},\"p50\":{:.3},\"p99\":{:.3},\"max\":{:.3}}},\"host_allocs\":{},\"host_allocs_per_step\":{:.3},\"host_allocs_steady\":{},\"host_allocs_steady_steps\":{},\"host_allocs_steady_per_step\":{:.3},\"guest_mem_peak_pages\":{},\"guest_mem_peak_bytes\":{},\"rss_kb\":{},\"wall_ms\":{:.2},\"exit\":{},\"fault\":{},\"engine\":\"{}\",\"aot_lib\":{}}}",
             app.manifest.name,
             runs,
             module_size,
@@ -576,9 +744,21 @@ fn cmd_budget(args: &[String]) -> i32 {
             wall_ns as f64 / 1e6,
             exit.map(|c| c.to_string()).unwrap_or_else(|| "null".into()),
             fault.as_ref().map(|f| format!("\"{}\"", f.replace('"', "\\\""))).unwrap_or_else(|| "null".into()),
+            engine,
+            aot_lib
+                .as_ref()
+                .map(|p| format!("\"{}\"", p.replace('"', "\\\"")))
+                .unwrap_or_else(|| "null".into()),
         );
     } else {
         println!("budget report for {}", app.manifest.name);
+        println!(
+            "  engine               {}",
+            match &aot_lib {
+                Some(p) => format!("native ({})", p),
+                None => "interp".to_string(),
+            }
+        );
         println!("  module size          {} bytes", module_size);
         println!("  steps                {}", steps);
         println!("  effects              {}", effects);
@@ -672,6 +852,17 @@ fn cmd_replay(args: &[String]) -> i32 {
                 }
             }
             "--json" => json = true,
+            "--no-aot" => set_aot_mode(AotMode::Off),
+            "--aot" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => set_aot_mode(AotMode::Explicit(v.clone())),
+                    None => {
+                        eprintln!("--aot needs a FILE");
+                        return 2;
+                    }
+                }
+            }
             s if s.starts_with("--") => {
                 eprintln!("unknown flag {}", s);
                 return 2;
@@ -683,7 +874,7 @@ fn cmd_replay(args: &[String]) -> i32 {
     let (app_path, trace_file) = match (app_path, trace_file) {
         (Some(a), Some(t)) => (a, t),
         _ => {
-            eprintln!("usage: stepcore replay <app> --trace FILE");
+            eprintln!("usage: stepcore replay <app> --trace FILE [--sandbox DIR] [--json] [--gfx [--gfx-size WxH] [--shot FILE.png]] [--aot LIB | --no-aot]");
             return 2;
         }
     };
@@ -713,6 +904,8 @@ fn cmd_replay(args: &[String]) -> i32 {
         .unwrap_or_else(|| std::env::temp_dir().join("stepcore-replay-sandbox"));
     let mut opts = RuntimeOpts::new(sandbox);
     opts.args = extra_args;
+    let aot_lib = resolve_aot_for(&app);
+    opts.aot = aot_lib.clone();
     let (gfx_sink, gfx_renderer): (Option<Box<dyn GfxSink>>, Option<Rc<RefCell<Renderer>>>) = if gfx
     {
         match parse_gfx_size(&gfx_size_s) {
@@ -752,7 +945,17 @@ fn cmd_replay(args: &[String]) -> i32 {
                     }
                 }
             }
-            print_replay_report(&app.manifest.name, &r, json);
+            print_replay_report(
+                &app.manifest.name,
+                &r,
+                json,
+                if aot_lib.is_some() {
+                    "native"
+                } else {
+                    "interp"
+                },
+                aot_lib.as_deref(),
+            );
             if r.matched {
                 0
             } else {
@@ -766,10 +969,16 @@ fn cmd_replay(args: &[String]) -> i32 {
     }
 }
 
-fn print_replay_report(name: &str, r: &ReplayReport, json: bool) {
+fn print_replay_report(
+    name: &str,
+    r: &ReplayReport,
+    json: bool,
+    engine: &str,
+    aot_lib: Option<&str>,
+) {
     if json {
         println!(
-            "{{\"app\":\"{}\",\"matched\":{},\"inputs_consumed\":{},\"inputs_total\":{},\"effects_generated\":{},\"effects_recorded\":{},\"generated_digest\":\"{}\",\"recorded_digest\":\"{}\",\"first_mismatch\":{}}}",
+            "{{\"app\":\"{}\",\"matched\":{},\"inputs_consumed\":{},\"inputs_total\":{},\"effects_generated\":{},\"effects_recorded\":{},\"generated_digest\":\"{}\",\"recorded_digest\":\"{}\",\"first_mismatch\":{},\"engine\":\"{}\",\"aot_lib\":{}}}",
             name,
             r.matched,
             r.inputs_consumed,
@@ -781,6 +990,10 @@ fn print_replay_report(name: &str, r: &ReplayReport, json: bool) {
             r.first_mismatch
                 .as_ref()
                 .map(|m| format!("\"{}\"", m.replace('"', "\\\"")))
+                .unwrap_or_else(|| "null".into()),
+            engine,
+            aot_lib
+                .map(|p| format!("\"{}\"", p.replace('"', "\\\"")))
                 .unwrap_or_else(|| "null".into())
         );
     } else {
@@ -801,6 +1014,13 @@ fn print_replay_report(name: &str, r: &ReplayReport, json: bool) {
         if let Some(m) = &r.first_mismatch {
             println!("  first mismatch: {}", m);
         }
+        println!(
+            "  engine {}",
+            match aot_lib {
+                Some(p) => format!("native ({})", p),
+                None => "interp".to_string(),
+            }
+        );
     }
 }
 
@@ -890,17 +1110,16 @@ fn cmd_run(args: &[String]) -> i32 {
             "--aot" => {
                 i += 1;
                 match args.get(i) {
-                    Some(v) => {
-                        let _ = AOT_LIB.set(v.clone());
-                    }
+                    Some(v) => set_aot_mode(AotMode::Explicit(v.clone())),
                     None => {
                         eprintln!(
-                            "--aot needs a FILE (shared library built by `stepcore aot --build`)"
+                            "--aot needs a FILE (an image from `stepcore aot --build/--cache`); use --no-aot to force the interpreter"
                         );
                         return 2;
                     }
                 }
             }
+            "--no-aot" => set_aot_mode(AotMode::Off),
             "--no-auto-clock" => no_auto_clock = true,
             s if s.starts_with("--") => {
                 eprintln!("unknown flag {}", s);
@@ -914,7 +1133,7 @@ fn cmd_run(args: &[String]) -> i32 {
         Some(p) => p,
         None => {
             eprintln!(
-                "usage: stepcore run <app> [--script FILE] [--sandbox DIR] [--trace FILE] [--json]"
+                "usage: stepcore run <app> [--script FILE] [--sandbox DIR] [--trace FILE] [--json] [--no-aot | --aot LIB]"
             );
             return 2;
         }
@@ -1075,6 +1294,7 @@ fn demo_sandbox(tag: &str) -> PathBuf {
 }
 
 fn cmd_demo(_args: &[String]) -> i32 {
+    set_aot_mode(AotMode::Off);
     let dist = dist_dir();
     let mut c = Checker::new();
     if !dist.is_dir() {
@@ -1542,83 +1762,14 @@ fn cmd_demo(_args: &[String]) -> i32 {
 
 // ---- main -------------------------------------------------------------------
 
-/// `stepcore aot <module.wasm> -o out.c | --build out.(so|dll)` — wasm -> C
-/// native image (ADR 0004). `--build` transpiles and invokes the system C
-/// compiler (`STEPCORE_CC` or gcc/cc/clang) to produce a shared library that
-/// the runtime can load with `--aot`.
-fn cmd_aot(args: &[String]) -> i32 {
-    let mut wasm_path: Option<String> = None;
-    let mut out_c: Option<String> = None;
-    let mut out_lib: Option<String> = None;
-    let mut i = 0;
-    while i < args.len() {
-        match args[i].as_str() {
-            "-o" => {
-                i += 1;
-                out_c = args.get(i).cloned();
-            }
-            "--build" => {
-                i += 1;
-                out_lib = args.get(i).cloned();
-            }
-            s if !s.starts_with('-') && wasm_path.is_none() => wasm_path = Some(s.to_string()),
-            s => {
-                eprintln!("aot: unknown argument {}", s);
-                return 2;
-            }
-        }
-        i += 1;
-    }
-    let wasm_path = match wasm_path {
-        Some(p) => p,
-        None => {
-            eprintln!("usage: stepcore aot <module.wasm> -o out.c | --build out.(so|dll)");
-            return 2;
-        }
-    };
-    let wasm = match fs::read(&wasm_path) {
-        Ok(b) => b,
-        Err(e) => {
-            eprintln!("aot: {}: {}", wasm_path, e);
-            return 2;
-        }
-    };
-    let module = match stepcore_wasm::Module::parse(&wasm) {
-        Ok(m) => m,
-        Err(t) => {
-            eprintln!("aot: parse: {}", t);
-            return 2;
-        }
-    };
-    let c = match stepcore_wasm::aot::transpile(&module) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("aot: {}", e);
-            return 2;
-        }
-    };
-    let c_path: PathBuf = if let Some(p) = &out_c {
-        PathBuf::from(p)
-    } else if let Some(p) = &out_lib {
-        PathBuf::from(format!("{}.c", p))
-    } else {
-        eprintln!("aot: need -o FILE (C source) or --build FILE (shared library)");
-        return 2;
-    };
-    if let Err(e) = fs::write(&c_path, &c) {
-        eprintln!("aot: write {}: {}", c_path.display(), e);
-        return 2;
-    }
-    println!(
-        "aot: {} -> {} ({} bytes of C)",
-        wasm_path,
-        c_path.display(),
-        c.len()
-    );
-    let libp = match out_lib {
-        Some(p) => p,
-        None => return 0,
-    };
+/// `stepcore aot <module.wasm> -o out.c | --build out.(so|dll) | --cache DIR`
+/// — wasm -> C native image (ADR 0004). `--build` transpiles and invokes the
+/// system C compiler (`STEPCORE_CC` or gcc/cc/clang) to produce a shared
+/// library the runtime can load with `--aot`. `--cache DIR` is the dist cache
+/// mode: image `DIR/<stem>.<ext>` + metadata sidecar `<image>.aot` (wasm
+/// FNV-1a 64 hash + length + transpiler version); an image that already
+/// matches the wasm and the transpiler version is left untouched (skipped).
+fn compile_shared_lib(c_path: &Path, lib_path: &Path) -> Result<String, String> {
     let cc_env = std::env::var("STEPCORE_CC").ok();
     let candidates: Vec<String> = match cc_env {
         Some(s) => vec![s],
@@ -1639,17 +1790,9 @@ fn cmd_aot(args: &[String]) -> i32 {
         if !cfg!(windows) {
             cmd.arg("-fPIC");
         }
-        cmd.arg("-o").arg(&libp).arg(&c_path).arg("-lm");
+        cmd.arg("-o").arg(lib_path).arg(c_path).arg("-lm");
         match cmd.output() {
-            Ok(o) if o.status.success() => {
-                println!(
-                    "aot: built {} ({} bytes) with {}",
-                    libp,
-                    fs::metadata(&libp).map(|m| m.len()).unwrap_or(0),
-                    cc
-                );
-                return 0;
-            }
+            Ok(o) if o.status.success() => return Ok(cc),
             Ok(o) => {
                 let mut e = String::from_utf8_lossy(&o.stderr).to_string();
                 if e.len() > 4000 {
@@ -1662,8 +1805,207 @@ fn cmd_aot(args: &[String]) -> i32 {
             }
         }
     }
-    eprintln!("aot: C compilation failed:\n{}", last_err);
-    3
+    Err(format!("C compilation failed:\n{}", last_err))
+}
+
+/// Transpile `module` to C and compile it into `lib_path`; returns the compiler
+/// used. The temporary C source is written next to the image and removed.
+fn build_native_image(module: &stepcore_wasm::Module, lib_path: &Path) -> Result<String, String> {
+    let c = stepcore_wasm::aot::transpile(module)?;
+    let c_path = PathBuf::from(format!("{}.c", lib_path.display()));
+    fs::write(&c_path, &c).map_err(|e| format!("write {}: {}", c_path.display(), e))?;
+    let res = compile_shared_lib(&c_path, lib_path);
+    let _ = fs::remove_file(&c_path);
+    res
+}
+
+fn cmd_aot(args: &[String]) -> i32 {
+    let mut wasm_path: Option<String> = None;
+    let mut out_c: Option<String> = None;
+    let mut out_lib: Option<String> = None;
+    let mut cache_dir: Option<String> = None;
+    let mut check_only = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                i += 1;
+                out_c = args.get(i).cloned();
+            }
+            "--build" => {
+                i += 1;
+                out_lib = args.get(i).cloned();
+            }
+            "--cache" => {
+                i += 1;
+                cache_dir = args.get(i).cloned();
+            }
+            "--check" => check_only = true,
+            s if !s.starts_with('-') && wasm_path.is_none() => wasm_path = Some(s.to_string()),
+            s => {
+                eprintln!("aot: unknown argument {}", s);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let wasm_path = match wasm_path {
+        Some(p) => p,
+        None => {
+            eprintln!(
+                "usage: stepcore aot <module.wasm> -o out.c | --build out.(so|dll) | --cache DIR"
+            );
+            return 2;
+        }
+    };
+    let wasm = match fs::read(&wasm_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("aot: {}: {}", wasm_path, e);
+            return 2;
+        }
+    };
+    let wasm_hex = stepcore_abi::hex64(stepcore_abi::digest64(&wasm));
+    let stem = Path::new(&wasm_path)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("app")
+        .to_string();
+
+    // --cache DIR: the dist cache image (+ metadata sidecar), skipped if fresh.
+    if let Some(dir) = &cache_dir {
+        let dirp = PathBuf::from(dir);
+        if let Err(e) = fs::create_dir_all(&dirp) {
+            eprintln!("aot: cannot create {}: {}", dirp.display(), e);
+            return 2;
+        }
+        let img = dirp.join(format!("{}{}", stem, aot_ext()));
+        if check_only {
+            // verify only: no build, no files touched (used by conformance/CI)
+            if aot_meta_valid(&img, &wasm) {
+                println!(
+                    "aot: {}{}: up to date (wasm {}, transpiler {})",
+                    stem,
+                    aot_ext(),
+                    wasm_hex,
+                    stepcore_wasm::aot::AOT_VERSION
+                );
+                return 0;
+            } else {
+                eprintln!(
+                    "aot: {}{}: stale or missing (expected wasm {}, transpiler {})",
+                    stem,
+                    aot_ext(),
+                    wasm_hex,
+                    stepcore_wasm::aot::AOT_VERSION
+                );
+                return 1;
+            }
+        } else if aot_meta_valid(&img, &wasm) {
+            println!(
+                "aot: {}{}: up to date (wasm {}, transpiler {}), skipped",
+                stem,
+                aot_ext(),
+                wasm_hex,
+                stepcore_wasm::aot::AOT_VERSION
+            );
+            return 0;
+        }
+        let module = match stepcore_wasm::Module::parse(&wasm) {
+            Ok(m) => m,
+            Err(t) => {
+                eprintln!("aot: parse: {}", t);
+                return 2;
+            }
+        };
+        match build_native_image(&module, &img) {
+            Ok(cc) => {
+                if let Err(e) = write_aot_meta(&img, &wasm) {
+                    eprintln!("aot: {}", e);
+                    return 2;
+                }
+                println!(
+                    "aot: {} -> {} ({} bytes) with {} (wasm {}, transpiler {})",
+                    wasm_path,
+                    img.display(),
+                    fs::metadata(&img).map(|m| m.len()).unwrap_or(0),
+                    cc,
+                    wasm_hex,
+                    stepcore_wasm::aot::AOT_VERSION
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("aot: {}", e);
+                3
+            }
+        }
+    } else {
+        let module = match stepcore_wasm::Module::parse(&wasm) {
+            Ok(m) => m,
+            Err(t) => {
+                eprintln!("aot: parse: {}", t);
+                return 2;
+            }
+        };
+        let c = match stepcore_wasm::aot::transpile(&module) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("aot: {}", e);
+                return 2;
+            }
+        };
+        // `--build NAME` without an extension gets the platform extension.
+        let out_lib = out_lib.map(|p| {
+            let path = Path::new(&p);
+            if path.extension().is_none() {
+                format!("{}{}", p, aot_ext())
+            } else {
+                p
+            }
+        });
+        let c_path: PathBuf = if let Some(p) = &out_c {
+            PathBuf::from(p)
+        } else if let Some(p) = &out_lib {
+            PathBuf::from(format!("{}.c", p))
+        } else {
+            eprintln!("aot: need -o FILE (C source), --build FILE (shared library) or --cache DIR");
+            return 2;
+        };
+        if let Err(e) = fs::write(&c_path, &c) {
+            eprintln!("aot: write {}: {}", c_path.display(), e);
+            return 2;
+        }
+        println!(
+            "aot: {} -> {} ({} bytes of C)",
+            wasm_path,
+            c_path.display(),
+            c.len()
+        );
+        let Some(libp) = out_lib else {
+            return 0;
+        };
+        let lib_path = PathBuf::from(&libp);
+        match compile_shared_lib(&c_path, &lib_path) {
+            Ok(cc) => {
+                if let Err(e) = write_aot_meta(&lib_path, &wasm) {
+                    eprintln!("aot: {}", e);
+                    return 2;
+                }
+                println!(
+                    "aot: built {} ({} bytes) with {}",
+                    libp,
+                    fs::metadata(&lib_path).map(|m| m.len()).unwrap_or(0),
+                    cc
+                );
+                0
+            }
+            Err(e) => {
+                eprintln!("aot: {}", e);
+                3
+            }
+        }
+    }
 }
 
 fn main() {
@@ -1685,14 +2027,19 @@ fn main() {
             );
             println!("usage:");
             println!("  stepcore run <app-dir|module.wasm> [--script FILE] [--sandbox DIR] [--trace FILE] [--json] [--raw]");
-            println!("               [--gfx [--gfx-size WxH] [--shot FILE.png]] [--aot LIB]");
-            println!("  stepcore replay <app> --trace FILE [--sandbox DIR] [--json] [--gfx [--gfx-size WxH] [--shot FILE.png]]");
             println!(
-                "  stepcore budget <app> --script FILE [--sandbox DIR] [--runs N] [--gfx] [--json]"
+                "               [--gfx [--gfx-size WxH] [--shot FILE.png]] [--aot LIB | --no-aot]"
+            );
+            println!("  stepcore replay <app> --trace FILE [--sandbox DIR] [--json] [--gfx [--gfx-size WxH] [--shot FILE.png]] [--aot LIB | --no-aot]");
+            println!(
+                "  stepcore budget <app> --script FILE [--sandbox DIR] [--runs N] [--gfx] [--json] [--aot LIB | --no-aot]"
             );
             println!("  stepcore demo");
             println!(
-                "  stepcore aot <module.wasm> -o out.c | --build out.(so|dll)   (native AOT image)"
+                "  stepcore aot <module.wasm> -o out.c | --build out[.so|.dll] | --cache DIR   (native AOT image)"
+            );
+            println!(
+                "  auto AOT: <wasm dir>/aot/<app>.so|.dll is used when its .aot metadata matches the wasm hash; --no-aot or STEPCORE_AOT=0 disables"
             );
             println!("  stepcore version");
             println!("  (desktop window host: separate binary `stepcore-window <app> [--sandbox DIR] [--size WxH]`)");

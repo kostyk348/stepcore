@@ -182,10 +182,14 @@ unsafe extern "C" fn native_import(
     }
 }
 
+#[derive(Clone, Copy)]
 struct ExportInfo {
     wrapper: ScExp,
     n_params: usize,
-    results: Vec<ValType>,
+    n_results: u8,
+    /// Result types inline (max 4; MVP exports have at most one result):
+    /// copying the descriptor per call keeps `call_into` allocation-free.
+    results: [ValType; 4],
 }
 
 pub struct NativeInstance {
@@ -236,12 +240,20 @@ impl NativeInstance {
                         Some(s) => s,
                         None => continue,
                     };
+                    if results.len() > 4 {
+                        continue;
+                    }
+                    let mut rt = [ValType::I32; 4];
+                    for (k, t) in results.iter().enumerate() {
+                        rt[k] = *t;
+                    }
                     exports.insert(
                         name.clone(),
                         ExportInfo {
                             wrapper: std::mem::transmute::<*mut c_void, ScExp>(p),
                             n_params: params.len(),
-                            results,
+                            n_results: results.len() as u8,
+                            results: rt,
                         },
                     );
                 }
@@ -358,8 +370,8 @@ impl NativeInstance {
             ));
         }
         out.clear();
-        for (k, t) in info.results.iter().enumerate() {
-            out.push(decode(io[k], *t));
+        for k in 0..info.n_results as usize {
+            out.push(decode(io[k], info.results[k]));
         }
         Ok(CallStatus::Returned)
     }
@@ -374,19 +386,10 @@ impl NativeInstance {
         if self.fiber_mode && name == "_start" && !self.fiber_started {
             return self.fiber_start(host);
         }
-        let info = self
+        let info = *self
             .exports
             .get(name)
             .ok_or_else(|| Trap::new(format!("native: module has no export '{}'", name)))?;
-        // SAFETY: `info` borrows from self.exports; copy the two pieces we need.
-        let wrapper = info.wrapper;
-        let n_params = info.n_params;
-        let results = info.results.clone();
-        let info = ExportInfo {
-            wrapper,
-            n_params,
-            results,
-        };
         self.invoke_wrapper(&info, args, host, out)
     }
 
