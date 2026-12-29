@@ -12,6 +12,7 @@ use stepcore_abi::{
 };
 use stepcore_wasm::{CallOutcome, CallStatus, HostAction, Instance, Module, Trap, Val};
 
+use crate::engine::Engine;
 use crate::gfx::GfxSink;
 use crate::host::{errno, sc, write_mem, HostConfig, HostState, PendingSys, ResumeAction};
 use crate::policy::Policy;
@@ -52,6 +53,9 @@ pub struct RuntimeOpts {
     pub max_ops: Option<u64>,
     /// Capability policy root overrides manifest allow_paths.
     pub sandbox_root: PathBuf,
+    /// Optional native AOT image (shared library built by `stepcore aot --build`).
+    /// `None` = the continuable interpreter.
+    pub aot: Option<String>,
 }
 
 impl RuntimeOpts {
@@ -61,6 +65,7 @@ impl RuntimeOpts {
             args: Vec::new(),
             max_ops: None,
             sandbox_root: sandbox_root.into(),
+            aot: None,
         }
     }
 }
@@ -150,7 +155,7 @@ fn upload_texture(
 pub struct Runtime {
     pub manifest: Manifest,
     pub host: HostState,
-    pub inst: Instance,
+    pub inst: Engine,
     /// Parsed module, shared with forks (`Arc` clone, never re-parsed).
     pub module: Arc<Module>,
     /// Sandbox root the policy was built for (used to build a fork's policy).
@@ -216,8 +221,16 @@ impl Runtime {
         let mut host = HostState::new(policy, opts.host);
         let has_step = module.export("step").is_some();
         let has_start = module.export("_start").is_some();
-        let mut inst = Instance::instantiate_shared(module.clone(), &mut host)
-            .map_err(|t| RtError::Wasm(t.message))?;
+        let mut inst: Engine = match &opts.aot {
+            Some(lib) => Engine::Native(
+                crate::native::NativeInstance::load(module.clone(), lib)
+                    .map_err(|e| RtError::Wasm(format!("AOT: {}", e)))?,
+            ),
+            None => Engine::Interp(
+                Instance::instantiate_shared(module.clone(), &mut host)
+                    .map_err(|t| RtError::Wasm(t.message))?,
+            ),
+        };
 
         let (step, posix) = match manifest.personality {
             Personality::Step => {
@@ -403,6 +416,11 @@ impl Runtime {
     /// given the same inputs. POSIX processes have no state blob and cannot be
     /// forked here.
     pub fn fork(&mut self) -> Result<Runtime, RtError> {
+        if self.inst.is_native() {
+            return Err(RtError::Manifest(
+                "fork: not supported with the native AOT engine (use the interpreter)".into(),
+            ));
+        }
         let (head, booted, max_ops) = {
             let sc = self.step.as_mut().ok_or_else(|| {
                 RtError::Manifest("fork: only step-core processes can be forked".into())
@@ -420,8 +438,10 @@ impl Runtime {
         host.clock_ms = self.host.clock_ms;
         host.rng_state = self.host.rng_state;
         host.next_req = self.host.next_req;
-        let mut inst = Instance::instantiate_shared(self.module.clone(), &mut host)
-            .map_err(|t| RtError::Wasm(t.message))?;
+        let mut inst = Engine::Interp(
+            Instance::instantiate_shared(self.module.clone(), &mut host)
+                .map_err(|t| RtError::Wasm(t.message))?,
+        );
         let in_buf = call_i32_export(&mut inst, "sc_in_buf", &mut host)? as u32;
         let state_buf = call_i32_export(&mut inst, "sc_state_buf", &mut host)? as u32;
         Ok(Runtime {
@@ -1596,7 +1616,7 @@ pub fn profile_bit(name: &str) -> Option<u64> {
     })
 }
 
-fn call_i32_export(inst: &mut Instance, name: &str, host: &mut HostState) -> Result<i32, RtError> {
+fn call_i32_export(inst: &mut Engine, name: &str, host: &mut HostState) -> Result<i32, RtError> {
     match inst
         .call(name, &[], host, None)
         .map_err(|t| RtError::Wasm(t.message))?
@@ -1613,7 +1633,7 @@ fn call_i32_export(inst: &mut Instance, name: &str, host: &mut HostState) -> Res
 }
 
 fn write_args_block(
-    inst: &mut Instance,
+    inst: &mut Engine,
     host: &mut HostState,
     buf: u32,
     args: &[String],

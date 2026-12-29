@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.5.0 — 2026-12-29
+
+Native AOT backend: wasm -> C transpiler and a shared-library engine (`--aot`). Spout 11× faster.
+
+- **`stepcore-wasm::aot`** transpiles the decoded module to C: static slot resolution per
+  instruction (wasm's static operand height -> `st[K]`), structured control lowered to
+  labels/goto, a uniform `uint64_t f_N(rt_t*, const uint64_t*)` signature with argument
+  arrays for direct and indirect calls (`g_fns[]` + signature-id check), a linear-memory image
+  of `max_pages * 64 KiB` (`memory.grow` bumps the visible pages), data/elem/global init in
+  `sc_create`, traps via `setjmp`/`longjmp` (step cores), all MVP numeric ops + sign-extension
+  + saturating truncations + bulk memory (`memory.copy/fill/init`), exports wrapped as
+  `int sc_exp_<name>(rt_t*, uint64_t* io)`.
+- **POSIX suspend/resume on native code**: modules with imports run `_start` on a fiber
+  (Win32 `CreateFiber`/`SwitchToFiber`; POSIX `makecontext`/`swapcontext`; all inside the
+  generated C). A `sc.sys` import that answers `HostAction::Suspend` switches to the host
+  fiber; `resume` sets the value and switches back — the interpreter's suspend semantics,
+  natively.
+- **Runtime**: `Engine::{Interp, Native}` behind the runtime's call/memory surface,
+  `RuntimeOpts.aot`, `NativeInstance` (LoadLibraryA/dlopen, no crates) bridging imports to the
+  `Host` trait and mapping traps/exit. `fork()` refuses the native engine (interpreter only).
+- **CLI**: `stepcore aot <module.wasm> -o out.c | --build out.(so|dll)` (uses `STEPCORE_CC` or
+  gcc/cc/clang); `stepcore run ... --aot LIB`.
+- **Verification**: `crates/stepcore-rt/tests/aot.rs` (hello-step step core + kilo POSIX with
+  fibers: identical logs, effect-stream digest, exit code, saved file) and 4 new conformance
+  checks on spout (`aot: ...` build, exit 0, digest equals interpreter, PNG byte-identical).
+  Spout 65-frame scenario: **4283 ms interpreter -> 385 ms AOT (11×)**; mandel scenario
+  328 -> 80 ms. Trace digests identical in every AOT run.
+- Tests **127** (was 125), conformance **39** (was 35).
+- Not in 0.5.0: images are built on demand (no dist cache), big-endian hosts unsupported,
+  export wrapper caps at 16 params, native memory image capped at 1024 pages (64 MiB).
+
 ## 0.4.0 — 2026-12-29
 
 Cheap fork for step cores + RGB565 gfx2d textures (native AOT/JIT: designed, not shipped — see ADR 0004 §5).

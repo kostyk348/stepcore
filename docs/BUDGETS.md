@@ -1,9 +1,17 @@
-# Budgets and measurements (0.4.0)
+# Budgets and measurements (0.5.0)
 
 Release build (`cargo build --release`), C modules built by `tools/build-apps.sh`
 (wasm32, zig cc 0.17.1 = clang 22, `-Wl,--strip-debug`).
 Reproduce: `./target/release/stepcore budget dist/<app>.wasm --script <file> [--gfx] [--runs N] [--json]`
 and `./target/release/stepcore demo` (prints a budget summary at the end).
+
+**0.5.0 delta — native AOT (`stepcore aot --build` + `run --aot`), same Windows 11 x86_64 box,
+measured back-to-back:** spout 65-frame scenario (`key enter`, `eof`): interpreter **4283 ms**
+-> native **385 ms** (11×; includes process start, PNG write, sandbox); mandel `m2` scenario
+(`tick, right, +, q`): **328 ms -> 80 ms** (4×, dominated by the 160x120x64 recompute);
+trace digests identical, PNG snapshots byte-identical. Native images: hello-step C 70 KB ->
+.dll 70 KB, spout C 157 KB -> .dll 157 KB (gcc -O2 -shared). AOT tests: 2 in cargo test
+(skipped without a C compiler), 4 conformance checks.
 
 **0.4.0 delta (2026-12-29, same Windows 11 x86_64 box, machine speed fluctuating):** spout
 65-frame script `stepcore budget --gfx`: the guest no longer converts the 320×240 frame in
@@ -78,9 +86,9 @@ Notes:
 
 | check | result |
 |---|---|
-| `cargo test --workspace` | **125 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt semantics 12, rt gfx_sink 6, alloc_budget 4, fork 4, gfx renderer 16, cli 8) |
+| `cargo test --workspace` | **127 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt semantics 12, rt gfx_sink 6, alloc_budget 4, fork 4, aot 2, gfx renderer 16, cli 8) |
 | `stepcore demo` | **25/25 checks** (adds spout: SDL 1.2 game run, pixel assertions, trace replay match) |
-| `tests/conformance.sh` | **35 passed, 0 failed** (adds spout: exit/frames/PNG, two-run determinism, replay MATCH, replay PNG equality) |
+| `tests/conformance.sh` | **39 passed, 0 failed** (adds spout: exit/frames/PNG, two-run determinism, replay MATCH, replay PNG equality; AOT: spout built to a native image, exit 0, same digest, PNG equal) |
 | `scripts/e2e_gfx_window.sh` (X11 live window) | PASS (0.2.0): XTEST keys reach `stepcore-window`, Escape exits 0, `frames_presented=143–150`, 640x480 window screenshot captured |
 | parser fuzz (`stepcore-wasm` tests) | 60,000 random/mutated wasm buffers, 0 panics |
 | wire/JSON fuzz (`stepcore-abi` tests) | 100,000 random buffers, 0 panics |

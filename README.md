@@ -4,8 +4,8 @@
 
 ![banner](docs/banner.png)
 
-[![tests](https://img.shields.io/badge/tests-125%20rust%20%2B%2025%20demo%20%2B%2035%20conformance-brightgreen)](#tests-and-proof)
-[![version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-127%20rust%20%2B%2025%20demo%20%2B%2039%20conformance-brightgreen)](#tests-and-proof)
+[![version](https://img.shields.io/badge/version-0.5.0-blue)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-headless%20linux%20%2F%20wasm32-lightgrey)](#what-is-in-the-box)
 
@@ -40,7 +40,7 @@ game) and **mandel** (Mandelbrot viewer utility) written against the gfx2d profi
 | `stepcore-wasm` | `crates/stepcore-wasm` | zero-dependency WebAssembly MVP parser/validator + interpreter with **suspend / resume / yield** (call stack is data) |
 | `stepcore-rt` | `crates/stepcore-rt` | process machines (step + POSIX), effect outbox (timeout, cancel, backpressure, ordering), `GfxSink` routing, capability policy, virtual clock, trace replay |
 | `stepcore-gfx` | `crates/stepcore-gfx` | zero-dependency integer software renderer (clear / rect / sprite / text, 8x16 bitmap font) + deterministic PNG writer/reader |
-| `stepcore` CLI | `crates/stepcore-cli` | headless host: `run`, `replay`, `budget`, `demo`, ANSI screen snapshot, `--gfx`/`--shot` PNG snapshots, `--shot-every DIR` frame dump |
+| `stepcore` CLI | `crates/stepcore-cli` | headless host: `run`, `replay`, `budget`, `demo`, `aot` (wasm -> C image), ANSI screen snapshot, `--gfx`/`--shot` PNG snapshots, `--shot-every DIR` frame dump, `--aot LIB` native engine |
 | `stepcore-window` | `crates/stepcore-window` | desktop window host (winit 0.30 + softbuffer 0.4 — the only crate with external deps): 60 Hz ticks, keyboard → `IN_KEY`, frames presented |
 | C SDK | `sdk/` | step-core SDK (`sdk/step-sdk/stepcore_sdk.h`), gfx2d SDK (`sdk/gfx2d/stepcore_gfx.h`), libc-shim + crt0 (`sdk/libc-shim/`), **SDL 1.2 shim** (`sdk/sdl-shim/`), headers (`sdk/include/`) |
 | apps | `apps/`, `dist/` | `hello-step`, `breakout`, `mandel` (step cores), `kilo`, `game2048`, `spout` (POSIX, vendored upstream sources, unmodified) |
@@ -125,6 +125,11 @@ printf 'key enter\nkey a\neof\n' > /tmp/spout.script
 # 9. animated GIF from a frame dump (frames written as PNG by the headless renderer)
 ./target/release/stepcore run dist/breakout.wasm --gfx --shot-every /tmp/br-frames --script /tmp/breakout.script --sandbox /tmp/sb-gif
 python tools/make_gif.py /tmp/br-frames /tmp/breakout.gif --scale 2 --fps 12
+
+# 10. native AOT: transpile wasm -> C -> shared library (gcc / cc / clang), then run on it
+./target/release/stepcore aot dist/spout.wasm --build /tmp/spout-aot.so
+./target/release/stepcore run dist/spout.wasm --aot /tmp/spout-aot.so --gfx --shot /tmp/spout-aot.png \
+    --script /tmp/spout.script --sandbox /tmp/sb-spout-aot
 ```
 
 `run --json` prints a machine-readable summary (`exit`, `fault`, `steps`, `effects`, `logs`,
@@ -230,17 +235,18 @@ Effect semantics implemented and tested in `crates/stepcore-rt/tests/semantics.r
 Real output of this working tree is stored in [docs/DEMO.txt](docs/DEMO.txt) and
 [docs/CONFORMANCE.txt](docs/CONFORMANCE.txt):
 
-- `cargo test --workspace` → **125 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt
+- `cargo test --workspace` → **127 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt
   semantics 12, rt gfx_sink 6, **alloc_budget 4** with a counting global allocator, **fork 4**,
-  gfx renderer 16, cli 8); parser fuzz: 60,000 random/mutated wasm buffers, wire+JSON fuzz:
+  **aot 2** (native vs interpreter parity, skipped when no C compiler), gfx renderer 16, cli 8); parser fuzz: 60,000 random/mutated wasm buffers, wire+JSON fuzz:
   100,000 buffers, PNG decode fuzz on truncated/random input — no panics.
 - `stepcore demo` → **25/25 checks**: hello-step determinism and replay, kilo edited+ saved
   file and screen, 2048 moves and screen, breakout frames + pixel assertions (background,
   bricks, paddle), PNG roundtrip, **byte-identical PNG from replay**, mandel fractal colors
   and replay, **spout** (SDL 1.2 game) run + frame pixels + trace replay match.
-- `tests/conformance.sh` → **35 passed, 0 failed** (adds `--gfx/--shot`, replay PNG equality,
+- `tests/conformance.sh` → **39 passed, 0 failed** (adds `--gfx/--shot`, replay PNG equality,
   `E-PROFILE` refusal when `--gfx` is missing, spout determinism: two runs → byte-identical
-  PNG, replay MATCH, replay PNG equality).
+  PNG, replay MATCH, replay PNG equality; **native AOT**: spout transpiled to C, compiled, run
+  on the native engine → exit 0, same trace digest, PNG byte-identical to the interpreter).
 - `scripts/e2e_gfx_window.sh` on X11 → PASS: real window via `stepcore-window`, XTEST keys
   delivered, Escape exits with `exit=Some(0)`, `frames_presented=143–150` over ~2.5 s (~57 fps),
   640x480 window screenshot captured (`docs/shots/breakout-window.png`).
@@ -295,12 +301,14 @@ This is a working slice, not the whole map. What is **not** here:
   and `std::fs` path conversion in `FS_WRITE` on Windows (a documented exception, bounded to
   ≤3 transient allocs per write). POSIX apps allocate in the libc-shim as usual
   (kilo 248 / 2048 732 whole-scenario allocs, down from 56k / 185k).
-- **Interpreted, not AOT/JIT** — steps cost ~9–13 µs on this machine; spout frames ~100 ms
-  (the frame loop in the game's own `SDL_ScaleSurface` runs in the interpreter). The
-  interpreter is the mandatory fallback profile of map §4.1; a native AOT/JIT design (wasm → C
-  transpile + fibers for suspend) is recorded in ADR 0004 §5, not implemented yet. `SDL_Flip`
-  already uploads the 16-bpp surface as-is (RGB565 texture format 2), so no guest-side
-  conversion loop remains in the shim.
+- **AOT is wasm→C transpile + system C compiler, not a JIT** (ADR 0004 §4): `stepcore aot
+  <module.wasm> --build out.so` produces a native shared library; `--aot LIB` runs on it
+  (step cores through `sc_exp_*` wrappers with longjmp traps, POSIX modules through Win32
+  fibers / ucontext with the same suspend semantics). Spout's 65-frame scenario drops from
+  **4283 ms to 385 ms (11×)** with an identical trace digest and byte-identical PNG; mandel
+  328 → 80 ms. The interpreter stays the mandatory fallback (map §4.1). Limits: images are
+  built on demand (no dist cache), native memory image ≤ 1024 pages, export wrapper ≤ 16
+  params, big-endian hosts unsupported; `fork()` is interpreter-only.
 - **Wasm validation is structural** (sections, indices, limits, opcodes); full operand-stack type
   checking is not implemented — type/arity misuse traps at runtime. Engine safety caps: 4096
   pages (256 MiB) memory, 4096 call frames. No SIMD/threads/exceptions/GC/tail calls.

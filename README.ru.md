@@ -4,8 +4,8 @@
 
 ![banner](docs/banner.png)
 
-[![tests](https://img.shields.io/badge/tests-125%20rust%20%2B%2025%20demo%20%2B%2035%20conformance-brightgreen)](#тесты-и-доказательства)
-[![version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-127%20rust%20%2B%2025%20demo%20%2B%2039%20conformance-brightgreen)](#тесты-и-доказательства)
+[![version](https://img.shields.io/badge/version-0.5.0-blue)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-headless%20linux%20%2F%20wasm32-lightgrey)](#что-в-коробке)
 
@@ -40,7 +40,7 @@ SDL 1.2-шима, который превращает `SDL_Flip` в эффект
 | `stepcore-wasm` | `crates/stepcore-wasm` | парсер/валидатор WebAssembly MVP + интерпретатор с **suspend / resume / yield** (стек вызовов — данные) |
 | `stepcore-rt` | `crates/stepcore-rt` | машинки процессов (step + POSIX), очередь эффектов (таймаут, отмена, backpressure, порядок), маршрутизация `GfxSink`, capability-политика, виртуальные часы, replay трасс |
 | `stepcore-gfx` | `crates/stepcore-gfx` | целочисленный программный рендерер (clear / rect / sprite / text, битмап-шрифт 8x16) + детерминированный PNG-кодек |
-| CLI `stepcore` | `crates/stepcore-cli` | headless-хост: `run`, `replay`, `budget`, `demo`, экранный ANSI-снимок, `--gfx`/`--shot` PNG-снимки, дамп кадров `--shot-every DIR` |
+| CLI `stepcore` | `crates/stepcore-cli` | headless-хост: `run`, `replay`, `budget`, `demo`, `aot` (wasm → C образ), экранный ANSI-снимок, `--gfx`/`--shot` PNG-снимки, дамп кадров `--shot-every DIR`, `--aot LIB` нативный движок |
 | `stepcore-window` | `crates/stepcore-window` | desktop-хост с окном (winit 0.30 + softbuffer 0.4 — единственный крейт с внешними зависимостями): тики 60 Гц, клавиатура → `IN_KEY`, презентация кадров |
 | C SDK | `sdk/` | step-core SDK, gfx2d SDK, libc-шим + crt0, **SDL 1.2-шим** (`sdk/sdl-shim/`), заголовки |
 | приложения | `apps/`, `dist/` | `hello-step`, `breakout`, `mandel` (step cores), `kilo`, `game2048`, `spout` (POSIX, вендоренные исходники без правок) |
@@ -125,6 +125,11 @@ printf 'key enter\nkey a\neof\n' > /tmp/spout.script
 # 9. анимированный GIF из дампа кадров (PNG-кадры пишет headless-рендерер)
 ./target/release/stepcore run dist/breakout.wasm --gfx --shot-every /tmp/br-frames --script /tmp/breakout.script --sandbox /tmp/sb-gif
 python tools/make_gif.py /tmp/br-frames /tmp/breakout.gif --scale 2 --fps 12
+
+# 10. нативный AOT: wasm → C → разделяемая библиотека (gcc / cc / clang), запуск на ней
+./target/release/stepcore aot dist/spout.wasm --build /tmp/spout-aot.so
+./target/release/stepcore run dist/spout.wasm --aot /tmp/spout-aot.so --gfx --shot /tmp/spout-aot.png \
+    --script /tmp/spout.script --sandbox /tmp/sb-spout-aot
 ```
 
 `run --json` печатает машиночитаемую сводку (`exit`, `fault`, `steps`, `effects`, `logs`,
@@ -227,17 +232,18 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
 Реальный вывод этого рабочего дерева лежит в [docs/DEMO.txt](docs/DEMO.txt) и
 [docs/CONFORMANCE.txt](docs/CONFORMANCE.txt):
 
-- `cargo test --workspace` → **125 passed** (abi 39 вкл. gfx-кодек, wasm 30, rt unit 6, rt
+- `cargo test --workspace` → **127 passed** (abi 39 вкл. gfx-кодек, wasm 30, rt unit 6, rt
   semantics 12, rt gfx_sink 6, **alloc_budget 4** со считающим глобальным аллокатором,
-  **fork 4**, gfx-рендерер 16, cli 8); фаззинг парсера: 60 000 случайных/мутированных wasm-буферов,
+  **fork 4**, **aot 2** (паритет с интерпретатором, пропуск без C-компилятора), gfx-рендерер 16, cli 8); фаззинг парсера: 60 000 случайных/мутированных wasm-буферов,
   wire+JSON: 100 000 буферов, PNG-декод на битом вводе — без паник.
 - `stepcore demo` → **25/25 проверок**: детерминизм и replay hello-step, правка/сохранение и экран
   kilo, ходы и экран 2048, кадры breakout + проверки пикселей (фон, кирпичи, платформа),
   PNG-roundtrip, **байт-идентичный PNG из replay**, цвета фрактала mandel и replay,
   **spout** (SDL 1.2-игра): запуск + пиксели кадра + совпадение replay трассы.
-- `tests/conformance.sh` → **35 passed, 0 failed** (плюс `--gfx/--shot`, равенство PNG из replay,
+- `tests/conformance.sh` → **39 passed, 0 failed** (плюс `--gfx/--shot`, равенство PNG из replay,
   отказ `E-PROFILE` без `--gfx`, детерминизм spout: два прогона → побайтово одинаковый PNG,
-  replay MATCH, равенство PNG из replay).
+  replay MATCH, равенство PNG из replay; **нативный AOT**: spout транспилирован в C, собран,
+  запущен на нативном движке → exit 0, тот же digest трассы, PNG побайтово равен интерпретатору).
 - `scripts/e2e_gfx_window.sh` на X11 → PASS: живое окно `stepcore-window`, XTEST-клавиши доходят,
   Escape завершает с `exit=Some(0)`, `frames_presented=143–150` за ~2.5 с (~57 fps), снят скриншот
   окна 640x480 (`docs/shots/breakout-window.png`).
@@ -292,12 +298,15 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
   конвертация пути внутри `std::fs` при `FS_WRITE` на Windows (документированное исключение,
   ≤3 временных аллокаций на запись). POSIX-приложения аллоцируют в libc-шиме как обычно
   (kilo 248 / 2048 732 аллокации на сценарий, было 56 тыс. / 185 тыс.).
-- **Интерпретация, не AOT/JIT** — шаг ~9–13 мкс на этой машине; кадр spout ~100 мс (цикл
-  кадра в собственном `SDL_ScaleSurface` игры исполняется интерпретатором). Интерпретатор —
-  обязательный запасной профиль §4.1 карты; дизайн нативного AOT/JIT (транспиляция wasm → C
-  + файберы для suspend) записан в ADR 0004 §5, ещё не реализован. `SDL_Flip` уже загружает
-  16-битную поверхность как есть (формат текстуры RGB565 = 2), так что гостевого цикла
-  конверсии в шиме больше нет.
+- **AOT — это транспиляция wasm→C + системный C-компилятор, не JIT** (ADR 0004 §4):
+  `stepcore aot <module.wasm> --build out.so` даёт нативную разделяемую библиотеку;
+  `--aot LIB` исполняет на ней (step-ядра — через обёртки `sc_exp_*` с longjmp-ловушками,
+  POSIX-модули — через файберы Win32 / ucontext с той же семантикой suspend). Сценарий Spout
+  на 65 кадров: **4283 мс → 385 мс (11×)** при том же digest трассы и побайтово том же PNG;
+  mandel 328 → 80 мс. Интерпретатор остаётся обязательным запасным профилем (§4.1 карты).
+  Ограничения: образы собираются по запросу (без кэша в dist), образ памяти ≤ 1024 страниц,
+  обёртка экспорта ≤ 16 параметров, big-endian хосты не поддержаны; `fork()` — только
+  интерпретатор.
 - **Валидация Wasm структурная** (секции, индексы, лимиты, опкоды); полной проверки типов
   стека операндов нет — ошибки типов/арности ловятся трэпом в рантайме. Ограничители движка:
   4096 страниц (256 МиБ) памяти, 4096 кадров вызовов. Без SIMD/потоков/исключений/GC/tail calls.

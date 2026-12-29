@@ -192,6 +192,27 @@ check "spout: trace replay MATCH" $? "$(cat "$TMP/replay-spout.out")"
 cmp -s "$TMP/spout.png" "$TMP/spout-replay.png"
 check "spout: replay reproduces byte-identical PNG snapshot" $? "replay PNG differs from live PNG"
 
+# --- 3c. native AOT: wasm -> C -> shared library, spout runs on it -----------
+if command -v gcc >/dev/null 2>&1 || command -v cc >/dev/null 2>&1 || command -v clang >/dev/null 2>&1; then
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) AOTLIB="$TMP/spout-aot.dll" ;;
+    *) AOTLIB="$TMP/spout-aot.so" ;;
+  esac
+  "$BIN" aot dist/spout.wasm --build "$AOTLIB" > "$TMP/aot-build.out" 2>&1
+  check "aot: spout transpiled to C and compiled" $? "$(cat "$TMP/aot-build.out")"
+  OUT_AOT="$("$BIN" run dist/spout.wasm --aot "$AOTLIB" --gfx --shot "$TMP/spout-aot.png" --script "$TMP/spout.script" --sandbox "$TMP/gfx-spout-aot" --json)"
+  echo "$OUT_AOT" | grep -q '"exit":0'
+  check "aot: spout exits 0 on the native engine" $? "$OUT_AOT"
+  D_INTERP="$(echo "$OUT" | grep -o '"trace_digest":"[0-9a-f]*"' | cut -d'"' -f4)"
+  D_AOT="$(echo "$OUT_AOT" | grep -o '"trace_digest":"[0-9a-f]*"' | cut -d'"' -f4)"
+  [ -n "$D_AOT" ] && [ "$D_AOT" = "$D_INTERP" ]
+  check "aot: effect stream digest equals the interpreter ($D_INTERP)" $? "interp=$D_INTERP aot=$D_AOT"
+  cmp -s "$TMP/spout.png" "$TMP/spout-aot.png"
+  check "aot: PNG snapshot byte-identical to the interpreter" $? "PNG differs"
+else
+  echo "SKIP aot checks (no C compiler found)"
+fi
+
 # --- 4. budget report --------------------------------------------------------
 "$BIN" budget dist/hello-step.wasm --script "$TMP/hello.script" --sandbox "$TMP/budget-hello" --json > "$TMP/budget.json"
 grep -q '"host_allocs_per_step"' "$TMP/budget.json"

@@ -32,6 +32,10 @@ PASS spout: PNG snapshot written
 PASS spout: two runs produce byte-identical PNG (determinism)
 PASS spout: trace replay MATCH
 PASS spout: replay reproduces byte-identical PNG snapshot
+PASS aot: spout transpiled to C and compiled
+PASS aot: spout exits 0 on the native engine
+PASS aot: effect stream digest equals the interpreter (6d02c7c95da406e5)
+PASS aot: PNG snapshot byte-identical to the interpreter
 PASS budget report JSON generated
 ---
-35 passed, 0 failed
+39 passed, 0 failed

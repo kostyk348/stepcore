@@ -55,6 +55,9 @@ fn allocs() -> u64 {
 static SHOT_DIR: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 static SHOT_N: AtomicU64 = AtomicU64::new(0);
 
+/// `--aot FILE`: native AOT image (shared library) built by `stepcore aot --build`.
+static AOT_LIB: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// Headless gfx2d sink: a shared software renderer the CLI snapshots after the run.
 struct HeadlessGfx {
     renderer: Rc<RefCell<Renderer>>,
@@ -207,6 +210,7 @@ fn run_script(
     opts.args = args;
     opts.max_ops = max_ops;
     opts.host = cfg;
+    opts.aot = AOT_LIB.get().cloned();
 
     let t_wall = std::time::Instant::now();
     let mut rt = Runtime::new(&app.manifest, &app.wasm, opts).map_err(|e| e.to_string())?;
@@ -883,6 +887,20 @@ fn cmd_run(args: &[String]) -> i32 {
                 }
                 gfx = true;
             }
+            "--aot" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => {
+                        let _ = AOT_LIB.set(v.clone());
+                    }
+                    None => {
+                        eprintln!(
+                            "--aot needs a FILE (shared library built by `stepcore aot --build`)"
+                        );
+                        return 2;
+                    }
+                }
+            }
             "--no-auto-clock" => no_auto_clock = true,
             s if s.starts_with("--") => {
                 eprintln!("unknown flag {}", s);
@@ -1524,6 +1542,130 @@ fn cmd_demo(_args: &[String]) -> i32 {
 
 // ---- main -------------------------------------------------------------------
 
+/// `stepcore aot <module.wasm> -o out.c | --build out.(so|dll)` — wasm -> C
+/// native image (ADR 0004). `--build` transpiles and invokes the system C
+/// compiler (`STEPCORE_CC` or gcc/cc/clang) to produce a shared library that
+/// the runtime can load with `--aot`.
+fn cmd_aot(args: &[String]) -> i32 {
+    let mut wasm_path: Option<String> = None;
+    let mut out_c: Option<String> = None;
+    let mut out_lib: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-o" => {
+                i += 1;
+                out_c = args.get(i).cloned();
+            }
+            "--build" => {
+                i += 1;
+                out_lib = args.get(i).cloned();
+            }
+            s if !s.starts_with('-') && wasm_path.is_none() => wasm_path = Some(s.to_string()),
+            s => {
+                eprintln!("aot: unknown argument {}", s);
+                return 2;
+            }
+        }
+        i += 1;
+    }
+    let wasm_path = match wasm_path {
+        Some(p) => p,
+        None => {
+            eprintln!("usage: stepcore aot <module.wasm> -o out.c | --build out.(so|dll)");
+            return 2;
+        }
+    };
+    let wasm = match fs::read(&wasm_path) {
+        Ok(b) => b,
+        Err(e) => {
+            eprintln!("aot: {}: {}", wasm_path, e);
+            return 2;
+        }
+    };
+    let module = match stepcore_wasm::Module::parse(&wasm) {
+        Ok(m) => m,
+        Err(t) => {
+            eprintln!("aot: parse: {}", t);
+            return 2;
+        }
+    };
+    let c = match stepcore_wasm::aot::transpile(&module) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("aot: {}", e);
+            return 2;
+        }
+    };
+    let c_path: PathBuf = if let Some(p) = &out_c {
+        PathBuf::from(p)
+    } else if let Some(p) = &out_lib {
+        PathBuf::from(format!("{}.c", p))
+    } else {
+        eprintln!("aot: need -o FILE (C source) or --build FILE (shared library)");
+        return 2;
+    };
+    if let Err(e) = fs::write(&c_path, &c) {
+        eprintln!("aot: write {}: {}", c_path.display(), e);
+        return 2;
+    }
+    println!(
+        "aot: {} -> {} ({} bytes of C)",
+        wasm_path,
+        c_path.display(),
+        c.len()
+    );
+    let libp = match out_lib {
+        Some(p) => p,
+        None => return 0,
+    };
+    let cc_env = std::env::var("STEPCORE_CC").ok();
+    let candidates: Vec<String> = match cc_env {
+        Some(s) => vec![s],
+        None => vec!["gcc".to_string(), "cc".to_string(), "clang".to_string()],
+    };
+    let mut last_err = String::new();
+    for cc in candidates {
+        let mut it = cc.split_whitespace();
+        let prog = match it.next() {
+            Some(p) => p,
+            None => continue,
+        };
+        let mut cmd = std::process::Command::new(prog);
+        for a in it {
+            cmd.arg(a);
+        }
+        cmd.arg("-O2").arg("-shared");
+        if !cfg!(windows) {
+            cmd.arg("-fPIC");
+        }
+        cmd.arg("-o").arg(&libp).arg(&c_path).arg("-lm");
+        match cmd.output() {
+            Ok(o) if o.status.success() => {
+                println!(
+                    "aot: built {} ({} bytes) with {}",
+                    libp,
+                    fs::metadata(&libp).map(|m| m.len()).unwrap_or(0),
+                    cc
+                );
+                return 0;
+            }
+            Ok(o) => {
+                let mut e = String::from_utf8_lossy(&o.stderr).to_string();
+                if e.len() > 4000 {
+                    e.truncate(4000);
+                }
+                last_err = e;
+            }
+            Err(e) => {
+                last_err = format!("cannot run {}: {}", cc, e);
+            }
+        }
+    }
+    eprintln!("aot: C compilation failed:\n{}", last_err);
+    3
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let code = match args.first().map(|s| s.as_str()) {
@@ -1535,6 +1677,7 @@ fn main() {
         Some("replay") => cmd_replay(&args[1..]),
         Some("budget") => cmd_budget(&args[1..]),
         Some("demo") => cmd_demo(&args[1..]),
+        Some("aot") => cmd_aot(&args[1..]),
         Some("help") | Some("--help") | Some("-h") | None => {
             println!(
                 "stepcore {} — StepCore headless host",
@@ -1542,12 +1685,15 @@ fn main() {
             );
             println!("usage:");
             println!("  stepcore run <app-dir|module.wasm> [--script FILE] [--sandbox DIR] [--trace FILE] [--json] [--raw]");
-            println!("               [--gfx [--gfx-size WxH] [--shot FILE.png]]");
+            println!("               [--gfx [--gfx-size WxH] [--shot FILE.png]] [--aot LIB]");
             println!("  stepcore replay <app> --trace FILE [--sandbox DIR] [--json] [--gfx [--gfx-size WxH] [--shot FILE.png]]");
             println!(
                 "  stepcore budget <app> --script FILE [--sandbox DIR] [--runs N] [--gfx] [--json]"
             );
             println!("  stepcore demo");
+            println!(
+                "  stepcore aot <module.wasm> -o out.c | --build out.(so|dll)   (native AOT image)"
+            );
             println!("  stepcore version");
             println!("  (desktop window host: separate binary `stepcore-window <app> [--sandbox DIR] [--size WxH]`)");
             0

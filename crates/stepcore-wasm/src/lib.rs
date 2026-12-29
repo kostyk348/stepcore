@@ -16,6 +16,7 @@ use std::fmt;
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub mod aot;
 mod decode;
 mod exec;
 
@@ -152,6 +153,28 @@ impl Module {
     /// Least memory (pages) the module needs, from min limits and data segment ends.
     pub fn initial_pages(&self) -> u32 {
         self.initial_pages
+    }
+
+    /// Signature `(params, results)` of a function by index (imports first).
+    pub fn func_signature(&self, func_idx: u32) -> Option<(Vec<ValType>, Vec<ValType>)> {
+        let n_imp = self.imports.len() as u32;
+        if func_idx < n_imp {
+            let imp = &self.imports[func_idx as usize];
+            Some((imp.params.clone(), imp.results.clone()))
+        } else {
+            let def = (func_idx - n_imp) as usize;
+            let ti = *self.func_type_indices.get(def)?;
+            let ty = self.types.get(ti as usize)?;
+            Some((ty.params.clone(), ty.results.clone()))
+        }
+    }
+
+    /// Signature of an exported function.
+    pub fn export_signature(&self, name: &str) -> Option<(Vec<ValType>, Vec<ValType>)> {
+        match self.export(name)? {
+            ExportKind::Func(idx) => self.func_signature(*idx),
+            _ => None,
+        }
     }
 }
 

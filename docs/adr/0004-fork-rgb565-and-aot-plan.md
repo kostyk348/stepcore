@@ -1,6 +1,7 @@
 # ADR 0004 — Cheap fork for step cores, RGB565 textures, and the native AOT/JIT plan (0.4.0)
 
-Status: §1–§3 accepted for 0.4.0. §4 is a design proposal, **not implemented**.
+Status: §1–§3 accepted for 0.4.0. §4 (native AOT) **implemented in 0.5.0** — see §4.7 for
+what the implementation changed against the plan.
 
 ## 1. Fork = immutable shared head + lazy copy-on-write draft
 
@@ -43,7 +44,7 @@ Status: §1–§3 accepted for 0.4.0. §4 is a design proposal, **not implemente
   `spout` *slower* (LLVM lost the simple loop shape); the original loop stays. The interpreter
   `Val`-tagged stack remains the bottleneck.
 
-## 4. Native AOT/JIT — design, not shipped in 0.4.0
+## 4. Native AOT/JIT — plan (implemented in 0.5.0)
 
 Goal: execute wasm modules natively without changing the ABI. Chosen path: **wasm → C
 transpile + system C compiler**, cached per module (hash + toolchain version).
@@ -80,4 +81,22 @@ transpile + system C compiler**, cached per module (hash + toolchain version).
    of magnitude faster, which removes the ~100 ms/frame Spout bottleneck (the game's own
    `SDL_ScaleSurface` pixel loop) and the ~80–200 ms mandel recompute.
 
-Status: not implemented. This section exists so the design is reviewable before code.
+### 4.7 Implementation notes (0.5.0)
+
+- Transpiler lives in `crates/stepcore-wasm/src/aot.rs`; generated C is self-contained and
+  compiles with any C99 compiler (`gcc`/`cc`/`clang`; the generated code uses `setjmp`, C
+  fiber/`ucontext` only for modules with imports).
+- Step cores: `sc_exp_<export>(rt, io)` wraps `setjmp`; traps call `sc_trap` -> `longjmp`.
+  Modules with imports: `_start` runs on a fiber (`sc_fiber_start` / `sc_fiber_resume`), an
+  import that suspends switches back to the host and resumes with `rt->resume_val`.
+- Import bridge: `sc_set_import(rt, user, cb)`; the Rust side (`crates/stepcore-rt/src/native.rs`)
+  decodes args per the import's signature from `Module::imports()`, calls the `Host` trait with
+  the instance memory slice, and returns the result or suspend status.
+- Engine: `crates/stepcore-rt/src/engine.rs` — `Engine::{Interp, Native}`; `RuntimeOpts.aot`.
+  `fork()` refuses the native engine (interpreter only).
+- Limits: native memory image <= 1024 pages (64 MiB); export wrapper <= 16 params; little-endian
+  hosts only; images are built on demand (`stepcore aot ... --build out.(so|dll)`), no cache.
+
+Verified: `crates/stepcore-rt/tests/aot.rs` (hello-step + kilo parity: logs, effect digest,
+exit code, saved file), conformance AOT checks on spout (digest + byte-identical PNG),
+Spout 65 frames 4283 -> 385 ms (11x), mandel 328 -> 80 ms.
