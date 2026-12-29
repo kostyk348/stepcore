@@ -25,7 +25,6 @@
 
 static SDL_Surface video_surface;
 static SDL_PixelFormat video_format;
-static Uint32 *rgba_buf = NULL;        /* w*h RGBA8 conversion buffer */
 static Uint16 *last_pixels = NULL;     /* previous frame for the dirty check */
 static int surf_w = 0, surf_h = 0;
 static int view_w = 0, view_h = 0;
@@ -111,9 +110,8 @@ SDL_Surface *SDL_SetVideoMode(int width, int height, int bpp, Uint32 flags) {
     video_surface.pitch = (Uint16)(width * 2);
     video_surface.pixels = calloc((size_t)width * height, 2);
     video_surface.refcount = 1;
-    rgba_buf = (Uint32 *)malloc((size_t)width * height * 4);
     last_pixels = (Uint16 *)malloc((size_t)width * height * 2);
-    if (!video_surface.pixels || !rgba_buf || !last_pixels) {
+    if (!video_surface.pixels || !last_pixels) {
         set_err("SDL_SetVideoMode: out of memory");
         return NULL;
     }
@@ -232,37 +230,48 @@ static void put_u32(unsigned char *p, uint32_t v) {
     p[3] = (unsigned char)((v >> 24) & 0xFF);
 }
 
+static int pixels_same(const Uint16 *a, const Uint16 *b, int n) {
+    const Uint32 *wa = (const Uint32 *)a;
+    const Uint32 *wb = (const Uint32 *)b;
+    int i, w = n >> 1;
+    for (i = 0; i < w; i++)
+        if (wa[i] != wb[i]) return 0;
+    if (n & 1) return a[n - 1] == b[n - 1];
+    return 1;
+}
+
+static void pixels_copy(Uint16 *dst, const Uint16 *src, int n) {
+    Uint32 *wd = (Uint32 *)dst;
+    const Uint32 *ws = (const Uint32 *)src;
+    int i, w = n >> 1;
+    for (i = 0; i < w; i++) wd[i] = ws[i];
+    if (n & 1) dst[n - 1] = src[n - 1];
+}
+
 int SDL_Flip(SDL_Surface *screen) {
     unsigned char frame[4 + 12 + 52 + 8];
     unsigned char *p;
     Uint16 *px;
-    int i, n;
+    int n;
     sc_gfx_create_texture_args_t ta;
     sc_gfx_frame_args_t fa;
 
-    if (!screen || !screen->pixels || !rgba_buf || !last_pixels) return -1;
+    if (!screen || !screen->pixels || !last_pixels) return -1;
     n = screen->w * screen->h;
     px = (Uint16 *)screen->pixels;
-    if (memcmp(last_pixels, px, (size_t)n * 2) == 0) {
+    if (pixels_same(last_pixels, px, n)) {
         return 0; /* nothing changed: no upload, no frame */
     }
-    for (i = 0; i < n; i++) {
-        Uint16 c = px[i];
-        Uint32 r5 = (c >> 11) & 0x1F;
-        Uint32 g6 = (c >> 5) & 0x3F;
-        Uint32 b5 = c & 0x1F;
-        Uint32 r8 = (r5 << 3) | (r5 >> 2);
-        Uint32 g8 = (g6 << 2) | (g6 >> 4);
-        Uint32 b8 = (b5 << 3) | (b5 >> 2);
-        rgba_buf[i] = r8 | (g8 << 8) | (b8 << 16) | (0xFFu << 24);
-    }
-    memcpy(last_pixels, px, (size_t)n * 2);
+    pixels_copy(last_pixels, px, n);
 
+    /* The surface is RGB565 already: upload it as-is (fmt = 2). The host
+     * decodes it to RGBA8 in native code — no per-pixel guest loop here. */
     ta.handle = 1;
     ta.w = (uint32_t)screen->w;
     ta.h = (uint32_t)screen->h;
-    ta.ptr = (uint32_t)(uintptr_t)rgba_buf;
-    ta.len = (uint32_t)((size_t)n * 4);
+    ta.ptr = (uint32_t)(uintptr_t)px;
+    ta.len = (uint32_t)((size_t)n * 2);
+    ta.fmt = 2;
     if (sc_sys(SC_KIND_GFX_CREATE_TEXTURE, (int)(uintptr_t)&ta, (int)sizeof ta) < 0) {
         set_err("SDL_Flip: texture upload refused");
         return -1;

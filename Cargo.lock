@@ -1280,11 +1280,11 @@ dependencies = [
 
 [[package]]
 name = "stepcore-abi"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "stepcore-cli"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "stepcore-abi",
  "stepcore-gfx",
@@ -1294,14 +1294,14 @@ dependencies = [
 
 [[package]]
 name = "stepcore-gfx"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "stepcore-abi",
 ]
 
 [[package]]
 name = "stepcore-rt"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "stepcore-abi",
  "stepcore-gfx",
@@ -1310,11 +1310,11 @@ dependencies = [
 
 [[package]]
 name = "stepcore-wasm"
-version = "0.3.0"
+version = "0.4.0"
 
 [[package]]
 name = "stepcore-window"
-version = "0.3.0"
+version = "0.4.0"
 dependencies = [
  "softbuffer",
  "stepcore-abi",

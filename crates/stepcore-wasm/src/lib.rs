@@ -14,6 +14,7 @@
 
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 mod decode;
 mod exec;
@@ -196,7 +197,7 @@ pub enum CallStatus {
 
 /// A module instance: linear memory, globals, table, operand/call stacks.
 pub struct Instance {
-    module: Module,
+    module: Arc<Module>,
     state: ExecState,
 }
 
@@ -245,6 +246,12 @@ impl Instance {
     /// Instantiate: allocate memory, init globals/data/table, run the `start`
     /// function if present (host calls from `start` go to `host`).
     pub fn instantiate(module: Module, host: &mut dyn Host) -> Result<Instance, Trap> {
+        Self::instantiate_shared(Arc::new(module), host)
+    }
+
+    /// Instantiate from a shared module: a fork reuses the parent's parsed
+    /// module (`Arc` clone) instead of re-parsing or copying it.
+    pub fn instantiate_shared(module: Arc<Module>, host: &mut dyn Host) -> Result<Instance, Trap> {
         let initial_pages = module.initial_pages();
         if let (min, Some(max)) = module.memory_limits() {
             if min > max || initial_pages > max {

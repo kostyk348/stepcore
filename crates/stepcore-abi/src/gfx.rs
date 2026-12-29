@@ -19,6 +19,10 @@ pub const FRAME_CAP: usize = 262_144;
 pub const MAX_CMDS: usize = 4096;
 /// Texture pixel format: RGBA8.
 pub const FMT_RGBA8: u8 = 1;
+/// 16-bit RGB565 little-endian pixels (2 bytes per pixel); converted to RGBA8
+/// by the sink on upload. Used by the SDL 1.2 shim: the guest's video surface
+/// is RGB565 natively, so `SDL_Flip` uploads it with no guest-side conversion.
+pub const FMT_RGB565: u8 = 2;
 /// Max texture width/height in pixels.
 pub const MAX_TEX_DIM: u32 = 1024;
 /// `GFX_SPRITE` flag: multiply RGB by tint.
@@ -377,13 +381,19 @@ pub fn parse_text_ref(p: &[u8]) -> Result<(i32, i32, u32, i32, &str), AbiError> 
 }
 
 pub fn payload_gfx_create_texture(handle: u32, w: u16, h: u16, rgba: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(12 + rgba.len());
+    payload_gfx_create_texture_fmt(handle, w, h, FMT_RGBA8, rgba)
+}
+
+/// Same with an explicit pixel format (`FMT_RGBA8`: 4 bytes/px; `FMT_RGB565`:
+/// 2 bytes/px little-endian).
+pub fn payload_gfx_create_texture_fmt(handle: u32, w: u16, h: u16, fmt: u8, px: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12 + px.len());
     out.extend_from_slice(&handle.to_le_bytes());
     out.extend_from_slice(&w.to_le_bytes());
     out.extend_from_slice(&h.to_le_bytes());
-    out.push(FMT_RGBA8);
+    out.push(fmt);
     out.extend_from_slice(&[0u8; 3]);
-    out.extend_from_slice(rgba);
+    out.extend_from_slice(px);
     out
 }
 
@@ -402,11 +412,16 @@ pub fn parse_gfx_create_texture(p: &[u8]) -> Result<(u32, u16, u16, u8, &[u8]), 
     if p[9] != 0 || p[10] != 0 || p[11] != 0 {
         return Err(AbiError::new("GFX_CREATE_TEXTURE reserved bytes must be 0"));
     }
-    let expect = (w as usize) * (h as usize) * 4;
+    let bpp = match fmt {
+        FMT_RGB565 => 2,
+        _ => 4,
+    };
+    let expect = (w as usize) * (h as usize) * bpp;
     if p.len() != 12 + expect {
         return Err(AbiError::new(format!(
-            "GFX_CREATE_TEXTURE pixels {} bytes != w*h*4 ({})",
+            "GFX_CREATE_TEXTURE pixels {} bytes != w*h*{} ({})",
             p.len() - 12,
+            bpp,
             expect
         )));
     }

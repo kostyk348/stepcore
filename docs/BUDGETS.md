@@ -1,9 +1,17 @@
-# Budgets and measurements (0.3.0)
+# Budgets and measurements (0.4.0)
 
 Release build (`cargo build --release`), C modules built by `tools/build-apps.sh`
 (wasm32, zig cc 0.17.1 = clang 22, `-Wl,--strip-debug`).
 Reproduce: `./target/release/stepcore budget dist/<app>.wasm --script <file> [--gfx] [--runs N] [--json]`
 and `./target/release/stepcore demo` (prints a budget summary at the end).
+
+**0.4.0 delta (2026-12-29, same Windows 11 x86_64 box, machine speed fluctuating):** spout
+65-frame script `stepcore budget --gfx`: the guest no longer converts the 320×240 frame in
+`SDL_Flip` (RGB565 texture, fmt 2) and compares/copies the dirty buffer word-wise — wall time
+for the same script fell from 17.9 s to 6.9 s in an adjacent measurement (≈2.6×; the same
+machine measured 7.5 s for the 0.3.0 binary earlier the same day, so only the adjacent pair is
+a fair ratio). Remaining frame cost is the game's own `SDL_ScaleSurface` pixel loop in the
+interpreter (~100 ms/frame); native AOT/JIT is ADR 0004 §5, not shipped.
 
 0.3.0 numbers were measured on **Windows 11 x86_64** (the workspace machine): `rss_kb` is not
 reported by the CLI on Windows and `std::fs` allocates there for path → UTF-16 conversion (see
@@ -70,7 +78,7 @@ Notes:
 
 | check | result |
 |---|---|
-| `cargo test --workspace` | **121 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt semantics 12, rt gfx_sink 6, alloc_budget 4, gfx renderer 16, cli 8) |
+| `cargo test --workspace` | **125 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt semantics 12, rt gfx_sink 6, alloc_budget 4, fork 4, gfx renderer 16, cli 8) |
 | `stepcore demo` | **25/25 checks** (adds spout: SDL 1.2 game run, pixel assertions, trace replay match) |
 | `tests/conformance.sh` | **35 passed, 0 failed** (adds spout: exit/frames/PNG, two-run determinism, replay MATCH, replay PNG equality) |
 | `scripts/e2e_gfx_window.sh` (X11 live window) | PASS (0.2.0): XTEST keys reach `stepcore-window`, Escape exits 0, `frames_presented=143–150`, 640x480 window screenshot captured |

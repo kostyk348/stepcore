@@ -23,5 +23,5 @@ PASS mandel: trace replay matches
 PASS spout: SDL 1.2 game runs under POSIX+gfx shim, clean exit
 PASS spout: 640x480 frame has white field, dark borders/ship, colored grains
 PASS spout: trace replay matches
-budget hello-step: steps=7 effects=10 step_p50=8.60us step_p99=12.90us host_allocs=20 (2.86/step, steady 1.00/step) mem_peak=20 pages module=3985 bytes rss=0 kB
+budget hello-step: steps=7 effects=10 step_p50=11.70us step_p99=16.80us host_allocs=20 (2.86/step, steady 1.00/step) mem_peak=20 pages module=3985 bytes rss=0 kB
 25/25 checks passed

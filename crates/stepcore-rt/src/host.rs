@@ -548,8 +548,15 @@ impl HostState {
         let h = get_u32(args, 8)?;
         let ptr = get_u32(args, 12)?;
         let len = get_u32(args, 16)?;
+        // fmt is appended in ABI 1.0 rev.3 (kinds table §7.1): 1 = RGBA8, 2 = RGB565.
+        let fmt = if args.len() >= 24 {
+            get_u32(args, 20)? as u8
+        } else {
+            abi::gfx::FMT_RGBA8
+        };
         let px = read_mem(memory, ptr, len)?;
-        let payload = abi::gfx::payload_gfx_create_texture(handle, w as u16, h as u16, &px);
+        let payload =
+            abi::gfx::payload_gfx_create_texture_fmt(handle, w as u16, h as u16, fmt, &px);
         let req = self.alloc_req();
         let f = Frame::new(effect::GFX_CREATE_TEXTURE, req, payload);
         self.record_effect(&f);

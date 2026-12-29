@@ -127,12 +127,14 @@ typedef struct __attribute__((packed)) sc_gfx_frame_args {
 
 /* 11 SC_GFX_CREATE_TEXTURE {handle:u32, w:u32, h:u32, ptr:u32, len:u32}
  * -> EFF_GFX_CREATE_TEXTURE (async); returns 0 or -errno. */
+/* fmt: 1 = RGBA8 (len = w*h*4), 2 = RGB565 little-endian (len = w*h*2). */
 typedef struct __attribute__((packed)) sc_gfx_create_texture_args {
     uint32_t handle;
     uint32_t w;
     uint32_t h;
     uint32_t ptr;
     uint32_t len;
+    uint32_t fmt;
 } sc_gfx_create_texture_args_t;
 
 /* 12 SC_GFX_DESTROY_TEXTURE {handle:u32} -> EFF_GFX_DESTROY_TEXTURE (sync). */
@@ -158,7 +160,7 @@ _Static_assert(sizeof(sc_exit_args_t) == 4, "sc_exit_args size");
 _Static_assert(sizeof(sc_sleep_args_t) == 4, "sc_sleep_args size");
 _Static_assert(sizeof(sc_truncate_args_t) == 16, "sc_truncate_args size");
 _Static_assert(sizeof(sc_gfx_frame_args_t) == 8, "sc_gfx_frame_args size");
-_Static_assert(sizeof(sc_gfx_create_texture_args_t) == 20, "sc_gfx_create_texture_args size");
+_Static_assert(sizeof(sc_gfx_create_texture_args_t) == 24, "sc_gfx_create_texture_args size");
 _Static_assert(sizeof(sc_gfx_destroy_texture_args_t) == 4, "sc_gfx_destroy_texture_args size");
 _Static_assert(sizeof(sc_gfx_size_args_t) == 8, "sc_gfx_size_args size");
 #endif

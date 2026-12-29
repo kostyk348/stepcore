@@ -184,7 +184,7 @@ Syscall kinds (`kind` argument):
 | 8 | `SC_SLEEP` | `us:u32` | none (runtime suspends process until virtual clock advances `us`; deterministic) |
 | 9 | `SC_TRUNCATE` | `path_ptr:u32, path_len:u32, size:i64` → sets file length to `size` (used by `fopen(..., "w")`) | `EFF_FS_TRUNCATE` (kind 17) |
 | 10 | `SC_GFX_FRAME` | `ptr:u32, len:u32` → one gfx2d frame payload (§10.1) | `EFF_GFX_FRAME` (kind 15, sync, `req_id=0`) |
-| 11 | `SC_GFX_CREATE_TEXTURE` | `handle:u32, w:u32, h:u32, ptr:u32, len:u32` → RGBA8 pixels (`len = w*h*4`) | `EFF_GFX_CREATE_TEXTURE` (kind 18, async; suspends; `IN_IO_OK` empty or `IN_IO_ERR`) |
+| 11 | `SC_GFX_CREATE_TEXTURE` | `handle:u32, w:u32, h:u32, ptr:u32, len:u32, fmt:u32` → 1 = RGBA8 (`len = w*h*4`), 2 = RGB565 little-endian (`len = w*h*2`) | `EFF_GFX_CREATE_TEXTURE` (kind 18, async; suspends; `IN_IO_OK` empty or `IN_IO_ERR`) |
 | 12 | `SC_GFX_DESTROY_TEXTURE` | `handle:u32` | `EFF_GFX_DESTROY_TEXTURE` (kind 19, sync) |
 | 13 | `SC_GFX_SIZE` | `w_ptr:u32, h_ptr:u32` → writes `w:u32, h:u32` | `EFF_GFX_SIZE` (kind 20, async; suspends; `IN_IO_OK` = `w:u32, h:u32`) |
 | 14 | `SC_POLL_IN` | none → returns `1` if console input is ready (a byte is available or EOF was reached), `0` otherwise; never blocks | none (runtime-served; the `SC_READ(fd=0)` that follows emits `EFF_STREAM_IN`) |
@@ -283,7 +283,9 @@ the same effects through the syscall gate (§7.1 kinds 10..14); the payload form
 
 ### 10.2 Textures
 
-- `EFF_GFX_CREATE_TEXTURE` (async, `req_id != 0`): `handle != 0`,
+- `EFF_GFX_CREATE_TEXTURE` (async, `req_id != 0`): pixel format `fmt` = `1` (RGBA8, `w*h*4`
+  bytes) or `2` (RGB565 little-endian, `w*h*2` bytes; the sink decodes to RGBA8 on upload —
+  the SDL 1.2 shim uploads its 16-bpp surface without a guest-side conversion loop). `handle != 0`,
   `1 <= w,h <= 1024`, `fmt == 1` (RGBA8), `payload_len == 12 + w*h*4`.
   Re-using an existing handle replaces the texture. Budget/limit violation →
   `IN_IO_ERR(denied)`; no graphics sink → `IN_IO_ERR(unsupported)`.

@@ -4,8 +4,8 @@
 
 ![banner](docs/banner.png)
 
-[![tests](https://img.shields.io/badge/tests-121%20rust%20%2B%2025%20demo%20%2B%2035%20conformance-brightgreen)](#tests-and-proof)
-[![version](https://img.shields.io/badge/version-0.3.0-blue)](CHANGELOG.md)
+[![tests](https://img.shields.io/badge/tests-125%20rust%20%2B%2025%20demo%20%2B%2035%20conformance-brightgreen)](#tests-and-proof)
+[![version](https://img.shields.io/badge/version-0.4.0-blue)](CHANGELOG.md)
 [![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![platform](https://img.shields.io/badge/platform-headless%20linux%20%2F%20wasm32-lightgrey)](#what-is-in-the-box)
 
@@ -199,6 +199,14 @@ Two personae on the same ABI (details in [docs/ABI.md](docs/ABI.md) and
    emit, so POSIX games go through the same outbox, renderer, PNG snapshot and trace replay.
    Spout (below) is the proof object.
 
+5. **Cheap fork** (`Runtime::fork` / `commit_from`, ADR 0004) — a step-core process can be
+   forked in O(1) in the state size: the parent's live state becomes an immutable shared head
+   (`Arc<[u8]>`), the child gets an empty buffer (`deferred`) and materializes its own copy on
+   its first step (copy-on-write); the parsed module is shared (`Arc<Module>`). Commit moves
+   the child's state into the parent (or shares the head if the child never stepped); dropping
+   the child is an abort. Forked children are isolated: their steps, traces and logs do not
+   touch the parent.
+
 Effect semantics implemented and tested in `crates/stepcore-rt/tests/semantics.rs`:
 
 - **determinism / replay** — same inputs → byte-identical trace; replay matches, tampered trace rejected;
@@ -222,9 +230,9 @@ Effect semantics implemented and tested in `crates/stepcore-rt/tests/semantics.r
 Real output of this working tree is stored in [docs/DEMO.txt](docs/DEMO.txt) and
 [docs/CONFORMANCE.txt](docs/CONFORMANCE.txt):
 
-- `cargo test --workspace` → **121 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt
-  semantics 12, rt gfx_sink 6, **alloc_budget 4** with a counting global allocator, gfx
-  renderer 16, cli 8); parser fuzz: 60,000 random/mutated wasm buffers, wire+JSON fuzz:
+- `cargo test --workspace` → **125 passed** (abi 39 incl. gfx codec, wasm 30, rt unit 6, rt
+  semantics 12, rt gfx_sink 6, **alloc_budget 4** with a counting global allocator, **fork 4**,
+  gfx renderer 16, cli 8); parser fuzz: 60,000 random/mutated wasm buffers, wire+JSON fuzz:
   100,000 buffers, PNG decode fuzz on truncated/random input — no panics.
 - `stepcore demo` → **25/25 checks**: hello-step determinism and replay, kilo edited+ saved
   file and screen, 2048 moves and screen, breakout frames + pixel assertions (background,
@@ -279,15 +287,20 @@ This is a working slice, not the whole map. What is **not** here:
   via winit), no resize, no gamepad, no audio; the renderer is integer pixel-art (nearest
   scaling, no anti-aliasing). `mandel` recomputes its 160×120×64 texture in the interpreter
   (~180–200 ms per key).
-- **`fork()` returns `ENOSYS`** in the libc-shim (map §9: the owner's fork idea is not invented here).
+- **`fork()` (the libc call) returns `ENOSYS`** in the libc-shim; the map §9 idea is implemented
+  at the runtime level instead: cheap state fork for step cores (`Runtime::fork` / `commit_from`,
+  ADR 0004 — shared head, lazy copy-on-write, commit/drop). POSIX processes cannot be forked.
 - **Zero host allocations per step is reached only in steady state** (0.000/step after
   warm-up for log-only and gfx2d; asserted). Not zero: the first steps that grow the pools,
   and `std::fs` path conversion in `FS_WRITE` on Windows (a documented exception, bounded to
   ≤3 transient allocs per write). POSIX apps allocate in the libc-shim as usual
   (kilo 248 / 2048 732 whole-scenario allocs, down from 56k / 185k).
-- **Interpreted, not AOT** — steps cost ~9–13 µs on this machine, spout frames ~115 ms; the
-  interpreter is the mandatory fallback profile of map §4.1, AOT/JIT sits behind the same
-  `Instance`/`Host` API later.
+- **Interpreted, not AOT/JIT** — steps cost ~9–13 µs on this machine; spout frames ~100 ms
+  (the frame loop in the game's own `SDL_ScaleSurface` runs in the interpreter). The
+  interpreter is the mandatory fallback profile of map §4.1; a native AOT/JIT design (wasm → C
+  transpile + fibers for suspend) is recorded in ADR 0004 §5, not implemented yet. `SDL_Flip`
+  already uploads the 16-bpp surface as-is (RGB565 texture format 2), so no guest-side
+  conversion loop remains in the shim.
 - **Wasm validation is structural** (sections, indices, limits, opcodes); full operand-stack type
   checking is not implemented — type/arity misuse traps at runtime. Engine safety caps: 4096
   pages (256 MiB) memory, 4096 call frames. No SIMD/threads/exceptions/GC/tail calls.

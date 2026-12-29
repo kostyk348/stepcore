@@ -1,5 +1,36 @@
 # Changelog
 
+## 0.4.0 — 2026-12-29
+
+Cheap fork for step cores + RGB565 gfx2d textures (native AOT/JIT: designed, not shipped — see ADR 0004 §5).
+
+- **Cheap fork (map §9 idea, `v-universal` model: immutable head + draft, commit/abort).**
+  `Runtime::fork()` of a step-core process shares the parent's live state as an immutable
+  `Arc<[u8]>` head and gives the child an empty buffer with `deferred = true`; the child
+  materializes its own copy on its first step (copy-on-write). No state bytes are copied at
+  fork time (`Arc::ptr_eq` on the head, child buffer capacity 0, verified by tests), and a
+  second fork of unchanged state reuses the same head — O(1) in the state size. The parsed
+  module is shared too (`Instance::instantiate_shared(Arc<Module>)`, no re-parse).
+  `Runtime::commit_from(child)` adopts the child's state (buffer move or shared head, O(1));
+  aborting is `drop(child)`. Child inherits clock, RNG state and request counter; it has its
+  own trace/logs/inputs. POSIX processes have no state blob and refuse to fork.
+  New `crates/stepcore-rt/tests/fork.rs` (4 tests: head sharing/no-copy/lazy COW, isolation +
+  abort, commit + continue + never-stepped commit, POSIX/foreign refusal).
+- **RGB565 textures in gfx2d** (`docs/ABI.md §10.2`): `FMT_RGB565 = 2`; `EFF_GFX_CREATE_TEXTURE`
+  payload carries `fmt` and 2 bytes/pixel for RGB565; `GfxSink::create_texture_rgb565` has a
+  default implementation that decodes to RGBA8 and calls `create_texture`, so existing sinks
+  work unchanged. `SC_GFX_CREATE_TEXTURE` syscall args gained `fmt:u32` (24-byte struct).
+- **SDL 1.2 shim**: `SDL_Flip` no longer converts 320×240 RGB565 → RGBA8 in guest code; it
+  uploads the 16-bpp surface as-is (`fmt = 2`), decodes in the host, and compares/copies the
+  dirty-check buffer word-wise. `dist/spout.wasm` shrinks 40,454 → 40,321 bytes and the
+  per-frame guest work loses the 76,800-iteration conversion loop (measured ~2.6× faster
+  `stepcore budget` wall time for the 65-frame spout script in the same machine state).
+- Tests: **125** Rust tests (was 121; +4 fork), demo 25/25, conformance 35/35.
+- **Not in 0.4.0: native AOT/JIT.** The interpreted guest loop in Spout's `SDL_ScaleSurface`
+  is still the frame-time bottleneck (~100 ms/frame); ADR 0004 §5 records the concrete design
+  (wasm → C transpile, static memory image, uniform `f(rt, args)` ABI, trap via longjmp for
+  step cores / fibers for POSIX suspend-resume, cached native artifact) as the next slice.
+
 ## 0.3.0 — 2026-12-29
 
 Zero host allocations per step in steady state + real SDL 1.2 games on the gfx2d profile.

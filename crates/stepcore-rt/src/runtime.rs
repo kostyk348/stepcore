@@ -3,6 +3,8 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 
 use stepcore_abi::{
     self as abi, effect, input, profile, Frame, FrameRef, Manifest, Personality, TraceLog,
@@ -78,8 +80,21 @@ pub struct OutboxEntry {
 pub struct StepCore {
     pub in_buf: u32,
     pub state_buf: u32,
+    /// Live working state; after `fork` the child leaves this empty and reads
+    /// through `head` until its first step materializes it (copy-on-write).
     pub state: Vec<u8>,
+    /// Immutable shared snapshot (present after a fork or a commit from a
+    /// never-stepped child); `Arc` clone at fork — no state bytes are copied.
+    pub head: Option<Arc<[u8]>>,
+    /// True when `state` diverged from `head` (a step ran since the snapshot).
+    pub dirty: bool,
+    /// True when the live state is `head` itself (lazy view; materialized on
+    /// the child's first step).
+    pub deferred: bool,
 }
+
+/// Process ids for fork lineage checks (host bookkeeping only, never traced).
+static NEXT_PROCESS_ID: AtomicU64 = AtomicU64::new(1);
 
 pub struct Posix {
     pub args_buf: u32,
@@ -116,10 +131,33 @@ pub const WARM_OUTBOX: usize = 32;
 /// the caller regains control after this many auto-advances.
 pub const MAX_POSIX_AUTO_JUMPS: usize = 32;
 
+/// Upload a validated texture payload to the sink in its own pixel format.
+fn upload_texture(
+    sink: &mut dyn GfxSink,
+    handle: u32,
+    w: u16,
+    h: u16,
+    fmt: u8,
+    px: &[u8],
+) -> Result<(), String> {
+    match fmt {
+        abi::gfx::FMT_RGBA8 => sink.create_texture(handle, w, h, px),
+        abi::gfx::FMT_RGB565 => sink.create_texture_rgb565(handle, w, h, px),
+        other => Err(format!("unsupported texture format {}", other)),
+    }
+}
+
 pub struct Runtime {
     pub manifest: Manifest,
     pub host: HostState,
     pub inst: Instance,
+    /// Parsed module, shared with forks (`Arc` clone, never re-parsed).
+    pub module: Arc<Module>,
+    /// Sandbox root the policy was built for (used to build a fork's policy).
+    pub sandbox_root: PathBuf,
+    /// This process's id and, for a fork, the id of its parent.
+    pub id: u64,
+    pub parent: Option<u64>,
     pub step: Option<StepCore>,
     pub posix: Option<Posix>,
     pub input_queue: VecDeque<Frame>,
@@ -159,7 +197,7 @@ impl Runtime {
                 )));
             }
         }
-        let module = Module::parse(wasm).map_err(|t| RtError::Wasm(t.message))?;
+        let module = Arc::new(Module::parse(wasm).map_err(|t| RtError::Wasm(t.message))?);
         let (min_pages, max_pages) = module.memory_limits();
         if min_pages == 0 {
             return Err(RtError::Manifest("module has no memory".into()));
@@ -178,8 +216,8 @@ impl Runtime {
         let mut host = HostState::new(policy, opts.host);
         let has_step = module.export("step").is_some();
         let has_start = module.export("_start").is_some();
-        let mut inst =
-            Instance::instantiate(module, &mut host).map_err(|t| RtError::Wasm(t.message))?;
+        let mut inst = Instance::instantiate_shared(module.clone(), &mut host)
+            .map_err(|t| RtError::Wasm(t.message))?;
 
         let (step, posix) = match manifest.personality {
             Personality::Step => {
@@ -193,6 +231,9 @@ impl Runtime {
                         in_buf,
                         state_buf,
                         state: Vec::new(),
+                        head: None,
+                        dirty: false,
+                        deferred: false,
                     }),
                     None,
                 )
@@ -219,6 +260,10 @@ impl Runtime {
             manifest: manifest.clone(),
             host,
             inst,
+            module,
+            sandbox_root: opts.sandbox_root.clone(),
+            id: NEXT_PROCESS_ID.fetch_add(1, Ordering::Relaxed),
+            parent: None,
             step,
             posix,
             input_queue: VecDeque::with_capacity(WARM_INPUT_QUEUE),
@@ -327,6 +372,131 @@ impl Runtime {
 
     pub fn is_done(&self) -> bool {
         self.exit_code.is_some() || self.fault.is_some()
+    }
+
+    // ---- cheap fork: shared state head + copy-on-write draft ---------------
+
+    /// Live state length of a step-core process (`None` for POSIX).
+    pub fn state_len(&self) -> Option<usize> {
+        self.step.as_ref().map(|s| {
+            if s.deferred {
+                s.head.as_ref().map(|h| h.len()).unwrap_or(0)
+            } else {
+                s.state.len()
+            }
+        })
+    }
+
+    /// Cheap fork of a step-core process (head + draft, commit / drop).
+    ///
+    /// The child is a fresh instance of the same (shared, `Arc`) module. The
+    /// parent's live state becomes an immutable head; the fork clones the
+    /// `Arc` — **no state bytes are copied at fork time**. The child gets an
+    /// empty working buffer plus `deferred = true`: it materializes its own
+    /// copy of the state on its first step (copy-on-write). Forking again
+    /// without stepping in between reuses the same head (`Arc::ptr_eq`), so
+    /// repeated forks of one state are O(1) in its size.
+    ///
+    /// The child starts with its own trace, logs, input queue and empty
+    /// sandbox view of the same policy; it inherits the virtual clock reading,
+    /// the RNG state and the request counter, so its future is deterministic
+    /// given the same inputs. POSIX processes have no state blob and cannot be
+    /// forked here.
+    pub fn fork(&mut self) -> Result<Runtime, RtError> {
+        let (head, booted, max_ops) = {
+            let sc = self.step.as_mut().ok_or_else(|| {
+                RtError::Manifest("fork: only step-core processes can be forked".into())
+            })?;
+            if sc.dirty || sc.head.is_none() {
+                sc.head = Some(Arc::from(sc.state.as_slice()));
+                sc.dirty = false;
+            }
+            (sc.head.clone().unwrap(), self.booted, self.max_ops)
+        };
+        let mut cfg = self.host.cfg.clone();
+        cfg.replay = false;
+        let policy = Policy::new(&self.sandbox_root, self.manifest.allow_paths.clone());
+        let mut host = HostState::new(policy, cfg);
+        host.clock_ms = self.host.clock_ms;
+        host.rng_state = self.host.rng_state;
+        host.next_req = self.host.next_req;
+        let mut inst = Instance::instantiate_shared(self.module.clone(), &mut host)
+            .map_err(|t| RtError::Wasm(t.message))?;
+        let in_buf = call_i32_export(&mut inst, "sc_in_buf", &mut host)? as u32;
+        let state_buf = call_i32_export(&mut inst, "sc_state_buf", &mut host)? as u32;
+        Ok(Runtime {
+            manifest: self.manifest.clone(),
+            host,
+            inst,
+            module: self.module.clone(),
+            sandbox_root: self.sandbox_root.clone(),
+            id: NEXT_PROCESS_ID.fetch_add(1, Ordering::Relaxed),
+            parent: Some(self.id),
+            step: Some(StepCore {
+                in_buf,
+                state_buf,
+                state: Vec::new(),
+                head: Some(head),
+                dirty: false,
+                deferred: true,
+            }),
+            posix: None,
+            input_queue: VecDeque::with_capacity(WARM_INPUT_QUEUE),
+            outbox: VecDeque::with_capacity(WARM_OUTBOX),
+            exit_code: None,
+            fault: None,
+            booted,
+            steps: 0,
+            step_times_ns: Vec::with_capacity(1024),
+            max_ops,
+            replay_inputs: None,
+            gfx: None,
+            scratch: Scratch {
+                in_frame: Vec::with_capacity(WARM_IN_FRAME),
+                eff: Vec::with_capacity(WARM_EFF_STREAM),
+                state: Vec::with_capacity(WARM_STATE),
+                ret: Vec::with_capacity(4),
+            },
+        })
+    }
+
+    /// Commit a forked child's state into this process (the parent): the
+    /// child's working buffer is swapped in (O(1) in the state size) or, if the
+    /// child never stepped, the parent simply shares the child's head `Arc`
+    /// (also O(1)). The parent's next step runs on the adopted state. The
+    /// child is consumed — **aborting** a fork is just `drop(child)`.
+    pub fn commit_from(&mut self, mut child: Runtime) -> Result<(), RtError> {
+        if child.parent != Some(self.id) {
+            return Err(RtError::Manifest(
+                "commit_from: the child was not forked from this process".into(),
+            ));
+        }
+        if child.fault.is_some() {
+            return Err(RtError::Manifest(
+                "commit_from: refusing to adopt the state of a faulted child".into(),
+            ));
+        }
+        let c = child
+            .step
+            .take()
+            .ok_or_else(|| RtError::Manifest("commit_from: child has no step-core state".into()))?;
+        let p = self.step.as_mut().ok_or_else(|| {
+            RtError::Manifest("commit_from: parent has no step-core state".into())
+        })?;
+        if c.deferred {
+            // Child never stepped: its live state is still the shared head.
+            p.head = c.head;
+            p.deferred = true;
+            p.dirty = false;
+        } else {
+            p.head = None;
+            p.deferred = false;
+            p.dirty = true;
+            let mut old = std::mem::replace(&mut p.state, c.state);
+            old.clear();
+            self.scratch.state = old;
+        }
+        Ok(())
     }
 
     // ---- pump --------------------------------------------------------------
@@ -452,6 +622,17 @@ impl Runtime {
             return;
         }
         self.host.trace.push_input_bytes(&self.scratch.in_frame);
+        // Copy-on-write: a freshly forked child still views the shared head;
+        // its first step materializes the working buffer.
+        if let Some(s) = &mut self.step {
+            if s.deferred {
+                s.state.clear();
+                if let Some(h) = &s.head {
+                    s.state.extend_from_slice(h);
+                }
+                s.deferred = false;
+            }
+        }
         let (in_buf, state_buf, state_len) = match &self.step {
             Some(s) => (s.in_buf, s.state_buf, s.state.len()),
             None => return,
@@ -597,6 +778,7 @@ impl Runtime {
         // 5. Adopt the new state (swap, no copy) and record the stream.
         if let Some(s) = &mut self.step {
             let old = std::mem::replace(&mut s.state, new_state);
+            s.dirty = true;
             self.scratch.state = old;
         } else {
             self.scratch.state = new_state;
@@ -723,14 +905,14 @@ impl Runtime {
             if f.kind == effect::GFX_CREATE_TEXTURE {
                 if let Some(sink) = self.gfx.as_mut() {
                     if let Ok((h, w, hh, fmt, px)) = abi::gfx::parse_gfx_create_texture(f.payload) {
-                        if fmt == abi::gfx::FMT_RGBA8
+                        if (fmt == abi::gfx::FMT_RGBA8 || fmt == abi::gfx::FMT_RGB565)
                             && h != 0
                             && w > 0
                             && hh > 0
                             && w as u32 <= abi::gfx::MAX_TEX_DIM
                             && hh as u32 <= abi::gfx::MAX_TEX_DIM
                         {
-                            let _ = sink.create_texture(h, w, hh, px);
+                            let _ = upload_texture(sink.as_mut(), h, w, hh, fmt, px);
                         }
                     }
                 }
@@ -819,14 +1001,14 @@ impl Runtime {
                     if let Ok((h, w, hh, fmt, px)) =
                         abi::gfx::parse_gfx_create_texture(&frame.payload)
                     {
-                        if fmt == abi::gfx::FMT_RGBA8
+                        if (fmt == abi::gfx::FMT_RGBA8 || fmt == abi::gfx::FMT_RGB565)
                             && h != 0
                             && w > 0
                             && hh > 0
                             && w as u32 <= abi::gfx::MAX_TEX_DIM
                             && hh as u32 <= abi::gfx::MAX_TEX_DIM
                         {
-                            let _ = sink.create_texture(h, w, hh, px);
+                            let _ = upload_texture(sink.as_mut(), h, w, hh, fmt, px);
                         }
                     }
                 }
@@ -888,13 +1070,13 @@ impl Runtime {
                         if handle == 0
                             || w == 0
                             || h == 0
-                            || fmt != abi::gfx::FMT_RGBA8
+                            || (fmt != abi::gfx::FMT_RGBA8 && fmt != abi::gfx::FMT_RGB565)
                             || w as u32 > abi::gfx::MAX_TEX_DIM
                             || h as u32 > abi::gfx::MAX_TEX_DIM
                         {
                             Some(self.host.pooled_reply_err(req_id, abi::io_err::DENIED))
                         } else if let Some(sink) = self.gfx.as_mut() {
-                            match sink.create_texture(handle, w, h, px) {
+                            match upload_texture(sink.as_mut(), handle, w, h, fmt, px) {
                                 Ok(()) => Some(self.host.pooled_reply_ok(req_id, &[])),
                                 Err(e) => {
                                     self.host
