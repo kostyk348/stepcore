@@ -236,6 +236,9 @@ Real output of this working tree is stored in [docs/DEMO.txt](docs/DEMO.txt) and
 - `scripts/e2e_gfx_window.sh` on X11 → PASS: real window via `stepcore-window`, XTEST keys
   delivered, Escape exits with `exit=Some(0)`, `frames_presented=143–150` over ~2.5 s (~57 fps),
   640x480 window screenshot captured (`docs/shots/breakout-window.png`).
+- GitHub Actions CI (`.github/workflows/ci.yml`) → **green** on 0.3.0: fmt check, 121 tests,
+  all six apps rebuilt from source with system clang (wasm32), release build, demo 25/25,
+  conformance 35/35 (Linux runner; the X11 window e2e is local-only).
 
 Measured numbers (full table and caveats in [docs/BUDGETS.md](docs/BUDGETS.md)):
 
@@ -297,9 +300,11 @@ This is a working slice, not the whole map. What is **not** here:
   sleep (spout) replay identically too as long as the virtual clock is auto-advanced: the
   replay driver advances sleep deadlines like the live run and answers `SC_POLL_IN` from the
   recorded stream (spout: 70/70 inputs, 137/137 effects; verified).
-- **No CI run in GitHub Actions yet** — the workflow is in
-  [tools/ci.workflow.yml](tools/ci.workflow.yml) and runs locally as the three commands
-  above; pushing a workflow file needs the `workflow` token scope (see the release notes).
+- **CI** is [.github/workflows/ci.yml](.github/workflows/ci.yml) on `ubuntu-latest` (fmt,
+  `cargo test --workspace`, `tools/build-apps.sh` with system clang rebuilding all six apps
+  including spout, release build, `demo`, `conformance.sh`); the same steps are in
+  [tools/ci.workflow.yml](tools/ci.workflow.yml). The X11 window e2e stays local (needs xdotool
+  + X).
 
 ## Building your own app
 

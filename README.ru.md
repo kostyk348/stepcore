@@ -234,6 +234,9 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
 - `scripts/e2e_gfx_window.sh` на X11 → PASS: живое окно `stepcore-window`, XTEST-клавиши доходят,
   Escape завершает с `exit=Some(0)`, `frames_presented=143–150` за ~2.5 с (~57 fps), снят скриншот
   окна 640x480 (`docs/shots/breakout-window.png`).
+- GitHub Actions CI (`.github/workflows/ci.yml`) → **зелёный** на 0.3.0: fmt-проверка, 121 тест,
+  все шесть приложений пересобраны из исходников системным clang (wasm32), release-сборка,
+  demo 25/25, conformance 35/35 (Linux-раннер; X11 e2e окна — только локально).
 
 Измеренные числа (полная таблица и оговорки — в [docs/BUDGETS.md](docs/BUDGETS.md)):
 
@@ -294,8 +297,11 @@ hosts: headless CLI (run/replay/budget/demo/--gfx/--shot)   (stepcore-cli)
   `sleep` (spout) тоже воспроизводятся идентично, если виртуальные часы двигаются автоматически:
   драйвер replay продвигает дедлайны `sleep`, как живой прогон, и отвечает на `SC_POLL_IN` по
   записанному потоку (spout: 70/70 входов, 137/137 эффектов — проверено).
-- **CI в GitHub Actions ещё не прогнан** — workflow лежит в [tools/ci.workflow.yml](tools/ci.workflow.yml)
-  и локально повторяется тремя командами выше; для push файла workflow нужен scope `workflow`.
+- **CI** — [.github/workflows/ci.yml](.github/workflows/ci.yml) на `ubuntu-latest` (fmt,
+  `cargo test --workspace`, `tools/build-apps.sh` системным clang пересобирает все шесть
+  приложений, включая spout, release-сборка, `demo`, `conformance.sh`); те же шаги лежат в
+  [tools/ci.workflow.yml](tools/ci.workflow.yml). X11 e2e окна остаётся локальным (нужны xdotool
+  и X).
 
 ## Своё приложение
 
