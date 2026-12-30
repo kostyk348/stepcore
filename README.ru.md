@@ -71,6 +71,16 @@ Spout — настоящая SDL 1.2-игра (Kuni, 2002, MIT), пересоб�
 |---|---|---|
 | ![spout gif](docs/gifs/spout.gif) | ![breakout gif](docs/gifs/breakout.gif) | ![mandel gif](docs/gifs/mandel.gif) |
 
+**WordCraft на StepCore** — настоящий движок [WordCraft](https://github.com/storytold/wordcraft)
+v0.22.0 (`wordcraft-docx` → `wordcraft-layout` → `vello_cpu`) работает как step-core модуль
+(`dist/wordcraft.wasm`, 21 МБ, **ноль импортов**): читает `doc.docx` через `EFF_FS_READ`,
+верстает, растеризует страницу и загружает её в gfx2d плитками ≤800 КБ; `n`/`p` листают
+страницы. Подробности — [docs/WORDCRAFT.md](docs/WORDCRAFT.md), issue #7.
+
+| WordCraft, страница 1 (1024×768, `--shot`) | страница 2 |
+|---|---|
+| ![wordcraft](docs/shots/wordcraft.png) | ![wordcraft p2](docs/shots/wordcraft-p2.png) |
+
 ## Быстрый старт
 
 Нужны: Rust ≥ 1.75, `clang` с целью wasm32 (`wasm-ld`), `llvm-nm` (проверка импортов/экспортов

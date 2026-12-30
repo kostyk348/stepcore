@@ -1,0 +1,17 @@
+[package]
+name = "wordcraft-stepcore"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+# This crate is copied into a checkout of storytold/wordcraft as
+# crates/wordcraft-stepcore and built there (it uses their workspace crates).
+[lib]
+name = "wordcraft_stepcore"
+crate-type = ["cdylib"]
+
+[dependencies]
+wordcraft-docx = { path = "../docx" }
+wordcraft-doc = { path = "../doc" }
+wordcraft-layout = { path = "../layout" }
+wordcraft-render = { path = "../render" }

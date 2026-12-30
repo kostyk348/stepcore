@@ -1,0 +1,17 @@
+# Deterministic StepCore shim for `getrandom` 0.3.4 (no wasm-bindgen / no JS).
+# WordCraft's module build replaces the real crate through [patch.crates-io] so
+# that its wasm32 graph contains no JS imports (a StepCore module imports nothing).
+[workspace]
+
+[package]
+name = "getrandom"
+version = "0.3.4"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "deterministic getrandom stand-in for the WordCraft StepCore module"
+
+[features]
+default = ["std"]
+std = []
+wasm_js = []
+custom = []

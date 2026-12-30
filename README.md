@@ -29,7 +29,8 @@ a counting-allocator test) — plus six apps: the reference `hello-step` core, *
 game) and **mandel** (Mandelbrot viewer utility) written against the gfx2d profile, **kilo**
 (text editor) and **2048** (game) rebuilt from their original Linux sources, and **Spout**
 (a real SDL 1.2 game, rebuilt from its 2002 C sources against an SDL 1.2 shim that turns
-`SDL_Flip` into gfx2d effects).
+`SDL_Flip` into gfx2d effects) — plus **WordCraft** (storytold/wordcraft v0.22.0), a real word processor whose engine
+runs as a single zero-import step-core module ([docs/WORDCRAFT.md](docs/WORDCRAFT.md)).
 
 ## What is in the box
 
@@ -64,6 +65,16 @@ the SDL 1.2 shim (POSIX + gfx2d), rendered by the same software renderer:
 | spout, full frame | spout, zoomed play field |
 |---|---|
 | ![spout](docs/shots/spout.png) | ![spout zoom](docs/shots/spout-zoom.png) |
+
+**WordCraft on StepCore** — the real [WordCraft](https://github.com/storytold/wordcraft)
+v0.22.0 engine (`wordcraft-docx` → `wordcraft-layout` → `vello_cpu`) runs as a step-core module
+(`dist/wordcraft.wasm`, 21 MB, **zero imports**): it reads `doc.docx` over `EFF_FS_READ`, lays it
+out, rasterises the page and uploads it to gfx2d in ≤800 KB texture tiles; `n`/`p` flip pages.
+Details: [docs/WORDCRAFT.md](docs/WORDCRAFT.md), issue #7.
+
+| WordCraft page 1 (1024×768, `--shot`) | page 2 |
+|---|---|
+| ![wordcraft](docs/shots/wordcraft.png) | ![wordcraft p2](docs/shots/wordcraft-p2.png) |
 
 Animated captures (`docs/gifs/`, built with `tools/make_gif.py` from `--shot-every DIR`):
 

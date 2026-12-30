@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **WordCraft on StepCore (issue #7)** — the real WordCraft v0.22.0 engine
+  (`wordcraft-docx` → `wordcraft-layout` → `wordcraft-render`/`vello_cpu`) runs as a
+  step-core module: `dist/wordcraft.wasm` (21,311,188 B, **0 imports**, memory 8.3→512 MB,
+  4 exports: `sc_in_buf`, `sc_state_buf`, `step`, `memory`). New: `modules/wordcraft-step/`
+  (crate `wordcraft-stepcore`: BOOT → `GFX_SIZE` → chunked `FS_READ` of `doc.docx` → layout →
+  `render_page` → ≤800 KB texture tiles, one `CREATE_TEXTURE` per step → `GFX_FRAME`
+  CLEAR+SPRITE tiles+PRESENT; `n`/`p`/`q` keys), `patch-wordcraft.py` + `shims/getrandom-0.3|0.4`
+  (drops the two wasm32 browser spots — layout clock and getrandom — so the graph has no
+  wasm-bindgen/js-sys and links with zero imports), `tools/build-wordcraft-step.sh`,
+  `tools/mkdocx.py` + `docs/samples/wordcraft-demo.docx`, `docs/WORDCRAFT.md`,
+  `docs/shots/wordcraft{,-p2}.png`. Runs (interpreter): their `00-control.docx` at 640×480 in
+  1.74 s (353×456, 1 tile); 2-page demo at 1024×768 in 1.63 s (527×744, scale 0.88, 2 tiles);
+  `key n` / `key p` paging 1→2→1 in 35 steps / 3 frames. No AOT image and no Win98 host yet
+  (the C host's memory window is 64 MB; the module starts at 130 pages / 8.3 MB).
 - **gfx2d v1.1: `GFX_MESH` (ADR 0005)** — textured triangle lists (24.8 fixed
   coordinates, per-vertex RGBA, `MESH_FLAG_PREMUL`, clip rect, top-left rule,
   bilinear clamp, integer-only): the primitive egui-style UIs tessellate to.

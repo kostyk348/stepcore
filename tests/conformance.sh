@@ -350,6 +350,51 @@ else
   echo "SKIP win98 host checks (need an i686 msvcrt gcc via WIN98_CC or ../_tools/winlibs-i686, and python)"
 fi
 
+# --- 3e. WordCraft engine module (issue #7): docx -> layout -> render -> gfx2d ----
+WC_WASM="$(cygpath -m "$PWD/dist/wordcraft.wasm" 2>/dev/null || echo "$PWD/dist/wordcraft.wasm")"
+if [ -f dist/wordcraft.wasm ] && [ -n "$PYBIN" ]; then
+  mkdir -p "$TMP/wc"
+  cp docs/samples/wordcraft-demo.docx "$TMP/wc/doc.docx"
+  "$PYBIN" tools/wasm_info.py dist/wordcraft.wasm > "$TMP/wc-scan.out" 2>&1
+  grep -q "^imports total 0$" "$TMP/wc-scan.out"
+  check "wordcraft: module imports nothing" $? "$(head -4 "$TMP/wc-scan.out")"
+  grep -q "export sc_in_buf" "$TMP/wc-scan.out" && grep -q "export step " "$TMP/wc-scan.out"
+  check "wordcraft: exports sc_in_buf / sc_state_buf / step" $? "$(cat "$TMP/wc-scan.out")"
+  printf 'tick 16
+tick 16
+tick 16
+tick 16
+tick 16
+tick 16
+tick 16
+tick 16
+' > "$TMP/wc.script"
+  OUT="$("$BIN" run "$WC_WASM" --gfx --gfx-size 1024x768 --shot "$TMP/wc/page.png" --script "$TMP/wc.script" --sandbox "$TMP/wc" --json 2>&1)"
+  echo "$OUT" | grep -q '"frames_presented":1' && echo "$OUT" | grep -q 'page 1/2 rendered (527x744'
+  check "wordcraft: docx -> layout -> render -> 2 tiles -> frame (527x744)" $? "$OUT"
+  echo "$OUT" | grep -q '"fault":null'
+  check "wordcraft: no fault" $? "$OUT"
+  "$BIN" run "$WC_WASM" --gfx --gfx-size 1024x768 --shot "$TMP/wc/page2.png" --script "$TMP/wc.script" --sandbox "$TMP/wc" --json >/dev/null 2>&1
+  cmp -s "$TMP/wc/page.png" "$TMP/wc/page2.png"
+  check "wordcraft: second run byte-identical PNG (determinism)" $? "PNG differs"
+  { printf 'tick 16
+tick 16
+tick 16
+tick 16
+tick 16
+tick 16
+tick 16
+tick 16
+key n
+'; printf 'tick 16
+%.0s' 1 2 3 4 5 6 7 8 9 10; } > "$TMP/wc-nav.script"
+  OUT="$("$BIN" run "$WC_WASM" --gfx --gfx-size 1024x768 --shot "$TMP/wc/p2.png" --script "$TMP/wc-nav.script" --sandbox "$TMP/wc" --json 2>&1)"
+  echo "$OUT" | grep -q 'page 2/2 on screen' && echo "$OUT" | grep -q '"frames_presented":2'
+  check "wordcraft: key n turns to page 2" $? "$OUT"
+else
+  echo "SKIP wordcraft module checks (need dist/wordcraft.wasm and python)"
+fi
+
 # --- 4. budget report --------------------------------------------------------
 "$BIN" budget dist/hello-step.wasm --script "$TMP/hello.script" --sandbox "$TMP/budget-hello" --json > "$TMP/budget.json"
 grep -q '"host_allocs_per_step"' "$TMP/budget.json"
