@@ -12,6 +12,21 @@ pub const OP_RECT: u16 = 2;
 pub const OP_SPRITE: u16 = 3;
 pub const OP_TEXT: u16 = 4;
 pub const OP_PRESENT: u16 = 5;
+/// `GFX_MESH` (gfx2d v1.1, ADR 0005): textured triangle list. egui-style UIs
+/// tessellate to this; the rasteriser is integer-only (same pixels on the
+/// Rust renderer and the Windows 98 C host).
+pub const OP_MESH: u16 = 6;
+/// `GFX_MESH` command flags: vertex colours and the texture are premultiplied
+/// alpha (epaint `Color32` / egui textures). Colour = tex * vertex / 255.
+pub const MESH_FLAG_PREMUL: u16 = 1;
+/// `GFX_MESH` payload header: `tex:u32, clip:(x,y,w,h):i32, vcount:u32`.
+pub const MESH_HDR: usize = 24;
+/// One `GFX_MESH` vertex: `x:i32, y:i32, u:i32, v:i32, color:u32`.
+/// `x,y` are 24.8 fixed pixels; `u,v` are 24.8 fixed texels (0x100 = 1 texel).
+pub const MESH_VERTEX: usize = 20;
+/// Max vertices per `GFX_MESH` command: `(FRAME_CAP - MESH_HDR) / MESH_VERTEX`
+/// rounded down to a multiple of 3.
+pub const MESH_MAX_VERTS: usize = 13_104;
 
 /// Max `EFF_GFX_FRAME` payload in bytes.
 pub const FRAME_CAP: usize = 262_144;
@@ -183,6 +198,15 @@ impl<'a> FrameView<'a> {
             OP_TEXT => {
                 parse_text_ref(payload)?;
             }
+            OP_MESH => {
+                parse_mesh(payload)?;
+                if flags & !MESH_FLAG_PREMUL != 0 {
+                    return Err(AbiError::new(format!(
+                        "gfx cmd {}: unknown GFX_MESH flags {}",
+                        i, flags
+                    )));
+                }
+            }
             OP_PRESENT => {
                 if !payload.is_empty() {
                     return Err(AbiError::new("GFX_PRESENT payload must be empty"));
@@ -282,6 +306,27 @@ pub fn cmd_text(x: i32, y: i32, color: u32, scale: i32, text: &str) -> GfxCmd {
     }
 }
 
+/// Encode a `GFX_MESH` command from vertices (triangle list; vcount % 3 == 0).
+pub fn encode_mesh(tex: u32, clip: Rect, flags: u16, verts: &[MeshVertex]) -> GfxCmd {
+    let mut p = Vec::with_capacity(MESH_HDR + verts.len() * MESH_VERTEX);
+    p.extend_from_slice(&tex.to_le_bytes());
+    for v in [clip.x, clip.y, clip.w, clip.h] {
+        p.extend_from_slice(&v.to_le_bytes());
+    }
+    p.extend_from_slice(&(verts.len() as u32).to_le_bytes());
+    for v in verts {
+        for n in [v.x, v.y, v.u, v.v] {
+            p.extend_from_slice(&n.to_le_bytes());
+        }
+        p.extend_from_slice(&v.color.to_le_bytes());
+    }
+    GfxCmd {
+        op: OP_MESH,
+        flags,
+        payload: p,
+    }
+}
+
 pub fn cmd_present() -> GfxCmd {
     GfxCmd {
         op: OP_PRESENT,
@@ -340,6 +385,75 @@ pub fn parse_sprite(p: &[u8]) -> Result<SpriteArgs, AbiError> {
         tint: need_u32(p, 36)?,
         flags: need_u32(p, 40)? as u16,
     })
+}
+
+/// One `GFX_MESH` vertex (see `parse_mesh`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MeshVertex {
+    /// 24.8 fixed pixels (0x100 = 1 px).
+    pub x: i32,
+    pub y: i32,
+    /// 24.8 fixed texels (0x100 = 1 texel); ignored when the mesh has no texture.
+    pub u: i32,
+    pub v: i32,
+    /// RGBA8 little-endian as `R | G<<8 | B<<16 | A<<24`; premultiplied when
+    /// the command carries `MESH_FLAG_PREMUL`.
+    pub color: u32,
+}
+
+/// Parse a `GFX_MESH` payload: `tex:u32, clip:(x,y,w,h):i32*4, vcount:u32,
+/// verts: vcount*20`. `tex == 0` means solid vertex colour. `vcount` must be a
+/// non-zero multiple of 3 and `payload.len() == 24 + vcount*20`.
+pub fn parse_mesh(p: &[u8]) -> Result<(u32, Rect, &[u8]), AbiError> {
+    if p.len() < MESH_HDR {
+        return Err(AbiError::new(format!(
+            "GFX_MESH payload shorter than {} bytes: {}",
+            MESH_HDR,
+            p.len()
+        )));
+    }
+    let tex = need_u32(p, 0)?;
+    let clip = Rect {
+        x: need_i32(p, 4)?,
+        y: need_i32(p, 8)?,
+        w: need_i32(p, 12)?,
+        h: need_i32(p, 16)?,
+    };
+    let vcount = need_u32(p, 20)? as usize;
+    if vcount < 3 || vcount % 3 != 0 {
+        return Err(AbiError::new(format!(
+            "GFX_MESH vcount {} must be a multiple of 3 and >= 3",
+            vcount
+        )));
+    }
+    if vcount > MESH_MAX_VERTS {
+        return Err(AbiError::new(format!(
+            "GFX_MESH vcount {} exceeds max {}",
+            vcount, MESH_MAX_VERTS
+        )));
+    }
+    let expect = MESH_HDR + vcount * MESH_VERTEX;
+    if p.len() != expect {
+        return Err(AbiError::new(format!(
+            "GFX_MESH payload {} bytes != {} (vcount {})",
+            p.len(),
+            expect,
+            vcount
+        )));
+    }
+    Ok((tex, clip, &p[MESH_HDR..]))
+}
+
+/// Read vertex `i` from the `verts` slice returned by `parse_mesh`.
+pub fn mesh_vertex(verts: &[u8], i: usize) -> MeshVertex {
+    let o = i * MESH_VERTEX;
+    MeshVertex {
+        x: i32::from_le_bytes([verts[o], verts[o + 1], verts[o + 2], verts[o + 3]]),
+        y: i32::from_le_bytes([verts[o + 4], verts[o + 5], verts[o + 6], verts[o + 7]]),
+        u: i32::from_le_bytes([verts[o + 8], verts[o + 9], verts[o + 10], verts[o + 11]]),
+        v: i32::from_le_bytes([verts[o + 12], verts[o + 13], verts[o + 14], verts[o + 15]]),
+        color: u32::from_le_bytes([verts[o + 16], verts[o + 17], verts[o + 18], verts[o + 19]]),
+    }
 }
 
 pub fn parse_text(p: &[u8]) -> Result<TextArgs, AbiError> {
@@ -462,6 +576,58 @@ pub fn parse_gfx_size_reply(p: &[u8]) -> Result<(u32, u32), AbiError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mesh_roundtrip_and_validation() {
+        let verts = [
+            MeshVertex {
+                x: 256,
+                y: 256,
+                u: 0,
+                v: 0,
+                color: 0xFFFF_FFFF,
+            },
+            MeshVertex {
+                x: 512,
+                y: 256,
+                u: 256,
+                v: 0,
+                color: 0xFFFF_FFFF,
+            },
+            MeshVertex {
+                x: 512,
+                y: 512,
+                u: 256,
+                v: 256,
+                color: 0xFFFF_FFFF,
+            },
+        ];
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 100,
+            h: 100,
+        };
+        let cmd = encode_mesh(3, clip, MESH_FLAG_PREMUL, &verts);
+        let frame = encode_gfx_frame(&[cmd.clone(), cmd_present()]);
+        let back = decode_gfx_frame(&frame).unwrap();
+        assert_eq!(back[0], cmd);
+        let (tex, got_clip, vb) = parse_mesh(&cmd.payload).unwrap();
+        assert_eq!((tex, got_clip), (3, clip));
+        assert_eq!(mesh_vertex(vb, 1), verts[1]);
+        // vcount = 2 (not a multiple of 3)
+        let mut bad = cmd.clone();
+        bad.payload.truncate(MESH_HDR + 2 * MESH_VERTEX);
+        bad.payload[20..24].copy_from_slice(&2u32.to_le_bytes());
+        assert!(decode_gfx_frame(&encode_gfx_frame(&[bad])).is_err());
+        // unknown flags
+        let badf = encode_mesh(3, clip, 2, &verts);
+        assert!(decode_gfx_frame(&encode_gfx_frame(&[badf])).is_err());
+        // truncated payload
+        let mut tr = cmd.clone();
+        tr.payload.truncate(tr.payload.len() - 4);
+        assert!(decode_gfx_frame(&encode_gfx_frame(&[tr])).is_err());
+    }
 
     #[test]
     fn frame_roundtrip() {

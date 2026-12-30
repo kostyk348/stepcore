@@ -16,9 +16,11 @@ mod png;
 use std::collections::BTreeMap;
 
 use stepcore_abi::gfx::{
-    parse_clear, parse_rect, parse_sprite, parse_text_ref, FrameView, GfxCmd, FLAG_TINT, OP_CLEAR,
-    OP_PRESENT, OP_RECT, OP_SPRITE, OP_TEXT,
+    parse_clear, parse_mesh, parse_rect, parse_sprite, parse_text_ref, FrameView, GfxCmd,
+    FLAG_TINT, MESH_FLAG_PREMUL, OP_CLEAR, OP_MESH, OP_PRESENT, OP_RECT, OP_SPRITE, OP_TEXT,
 };
+
+mod mesh;
 
 /// Pixels per font cell horizontally / vertically.
 pub const FONT_W: u32 = 8;
@@ -40,10 +42,10 @@ pub struct FrameOutcome {
     pub presented: bool,
 }
 
-struct Texture {
-    w: u32,
-    h: u32,
-    rgba: Vec<u8>,
+pub(crate) struct Texture {
+    pub(crate) w: u32,
+    pub(crate) h: u32,
+    pub(crate) rgba: Vec<u8>,
 }
 
 pub struct Renderer {
@@ -241,7 +243,7 @@ impl Renderer {
         let mut view = FrameView::new(frame_payload).map_err(|e| e.to_string())?;
         let mut presented = false;
         while let Some(c) = view.next().map_err(|e| e.to_string())? {
-            if self.exec_cmd(c.op, c.payload)? {
+            if self.exec_cmd(c.op, c.flags, c.payload)? {
                 presented = true;
             }
         }
@@ -253,7 +255,7 @@ impl Renderer {
     pub fn draw_cmds(&mut self, cmds: &[GfxCmd]) -> Result<FrameOutcome, String> {
         let mut presented = false;
         for cmd in cmds {
-            if self.exec_cmd(cmd.op, &cmd.payload)? {
+            if self.exec_cmd(cmd.op, cmd.flags, &cmd.payload)? {
                 presented = true;
             }
         }
@@ -261,7 +263,7 @@ impl Renderer {
     }
 
     /// Execute one validated command; returns true when it presented a frame.
-    fn exec_cmd(&mut self, op: u16, payload: &[u8]) -> Result<bool, String> {
+    fn exec_cmd(&mut self, op: u16, flags: u16, payload: &[u8]) -> Result<bool, String> {
         match op {
             OP_CLEAR => {
                 let c = parse_clear(payload).map_err(|e| e.to_string())?;
@@ -288,6 +290,9 @@ impl Renderer {
                 let (x, y, color, scale, text) =
                     parse_text_ref(payload).map_err(|e| e.to_string())?;
                 self.draw_text(x, y, color, scale, text);
+            }
+            OP_MESH => {
+                self.draw_mesh(flags, payload)?;
             }
             OP_PRESENT => {
                 self.last_presented.rgba.copy_from_slice(&self.fb.rgba);
@@ -371,6 +376,34 @@ impl Renderer {
         Ok(())
     }
 
+    /// `GFX_MESH` (gfx2d v1.1): textured triangle list, see `mesh.rs`.
+    fn draw_mesh(&mut self, flags: u16, payload: &[u8]) -> Result<(), String> {
+        let (th, clip, verts) = parse_mesh(payload).map_err(|e| e.to_string())?;
+        let tex = if th == 0 {
+            None
+        } else {
+            Some(
+                self.textures
+                    .get(&th)
+                    .ok_or_else(|| format!("gfx mesh: unknown texture handle {}", th))?,
+            )
+        };
+        let fw = self.fb.width as i64;
+        let fh = self.fb.height as i64;
+        let x0 = (clip.x as i64).clamp(0, fw);
+        let y0 = (clip.y as i64).clamp(0, fh);
+        let x1 = (clip.x as i64 + clip.w as i64).clamp(0, fw);
+        let y1 = (clip.y as i64 + clip.h as i64).clamp(0, fh);
+        mesh::draw(
+            &mut self.fb,
+            tex,
+            (x0, y0, x1, y1),
+            verts,
+            flags & MESH_FLAG_PREMUL != 0,
+        );
+        Ok(())
+    }
+
     fn draw_text(&mut self, x: i32, y: i32, color_u32: u32, scale_i32: i32, text: &str) {
         let scale = scale_i32.clamp(1, 16) as i64;
         let color = color_bytes(color_u32);
@@ -442,6 +475,94 @@ mod tests {
             r.framebuffer().rgba[i + 2],
             r.framebuffer().rgba[i + 3],
         ]
+    }
+
+    #[test]
+    fn mesh_solid_textured_clip_premul() {
+        use stepcore_abi::gfx::{encode_mesh, MeshVertex, MESH_FLAG_PREMUL};
+        let mut r = Renderer::new(32, 32);
+        let red = 0xFF00_00FFu32; // R=255 G=0 B=0 A=255
+        let v = |x: i32, y: i32, u: i32, vv: i32, c: u32| MeshVertex {
+            x: x * 256,
+            y: y * 256,
+            u,
+            v: vv,
+            color: c,
+        };
+        let clip = Rect {
+            x: 0,
+            y: 0,
+            w: 32,
+            h: 32,
+        };
+        let quad = [
+            v(4, 4, 0, 0, red),
+            v(20, 4, 0, 0, red),
+            v(20, 20, 0, 0, red),
+            v(4, 4, 0, 0, red),
+            v(20, 20, 0, 0, red),
+            v(4, 20, 0, 0, red),
+        ];
+        r.draw_cmds(&[
+            cmd_clear([0, 0, 0, 255]),
+            encode_mesh(0, clip, 0, &quad),
+            cmd_present(),
+        ])
+        .unwrap();
+        assert_eq!(px(&r, 4, 4), [255, 0, 0, 255]);
+        assert_eq!(px(&r, 19, 9), [255, 0, 0, 255]);
+        assert_eq!(px(&r, 20, 20), [0, 0, 0, 255]);
+        assert_eq!(px(&r, 3, 4), [0, 0, 0, 255]);
+
+        // clip rect cuts the right half away
+        let clip2 = Rect {
+            x: 0,
+            y: 0,
+            w: 10,
+            h: 32,
+        };
+        r.draw_cmds(&[cmd_clear([0, 0, 0, 255]), encode_mesh(0, clip2, 0, &quad)])
+            .unwrap();
+        assert_eq!(px(&r, 9, 9), [255, 0, 0, 255]);
+        assert_eq!(px(&r, 10, 9), [0, 0, 0, 255]);
+
+        // textured quad over [0,8)x[0,8): 2x2 texture TL red, TR green, BL blue, BR white
+        let tex = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255,
+        ];
+        r.create_texture(5, 2, 2, &tex).unwrap();
+        let tq = [
+            v(0, 0, 0, 0, 0xFFFF_FFFF),
+            v(8, 0, 512, 0, 0xFFFF_FFFF),
+            v(8, 8, 512, 512, 0xFFFF_FFFF),
+            v(0, 0, 0, 0, 0xFFFF_FFFF),
+            v(8, 8, 512, 512, 0xFFFF_FFFF),
+            v(0, 8, 0, 512, 0xFFFF_FFFF),
+        ];
+        r.draw_cmds(&[cmd_clear([0, 0, 0, 255]), encode_mesh(5, clip, 0, &tq)])
+            .unwrap();
+        assert_eq!(px(&r, 1, 1), [255, 0, 0, 255]);
+        assert_eq!(px(&r, 6, 1), [0, 255, 0, 255]);
+        assert_eq!(px(&r, 1, 6), [0, 0, 255, 255]);
+        assert_eq!(px(&r, 6, 6), [255, 255, 255, 255]);
+
+        // premultiplied half-alpha red (128,0,0,128) over white -> 128 + 255*127/255 = 255 (R), 127 (G,B)
+        let half = 0x8000_0080u32;
+        let pq = [
+            v(4, 4, 0, 0, half),
+            v(20, 4, 0, 0, half),
+            v(20, 20, 0, 0, half),
+            v(4, 4, 0, 0, half),
+            v(20, 20, 0, 0, half),
+            v(4, 20, 0, 0, half),
+        ];
+        r.draw_cmds(&[
+            cmd_clear([255, 255, 255, 255]),
+            encode_mesh(0, clip, MESH_FLAG_PREMUL, &pq),
+        ])
+        .unwrap();
+        assert_eq!(px(&r, 8, 8), [255, 127, 127, 255]);
+        assert_eq!(px(&r, 1, 1), [255, 255, 255, 255]);
     }
 
     #[test]

@@ -273,6 +273,164 @@ static void draw_sprite(const uint8_t* pl) {
     }
 }
 
+/* ---- GFX_MESH (gfx2d v1.1, ADR 0005): C port of crates/stepcore-gfx/src/mesh.rs.
+ * Integer 24.8 arithmetic, identical rounding -> same pixels as the Rust renderer. */
+typedef struct {
+    int64_t x, y, u, v, c[4];
+} mesh_v;
+static int64_t mcross(int64_t ax, int64_t ay, int64_t bx, int64_t by, int64_t px,
+                      int64_t py) {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+static int mtl(int64_t ax, int64_t ay, int64_t bx, int64_t by) {
+    return ay > by || (ay == by && ax > bx);
+}
+static int64_t mfdiv(int64_t a, int64_t b) {
+    return a >= 0 ? a / b : -((-a + b - 1) / b);
+}
+static int64_t mclamp(int64_t v, int64_t lo, int64_t hi) {
+    return v < lo ? lo : (v > hi ? hi : v);
+}
+static void mload(const uint8_t* pl, int i, mesh_v* o) {
+    const uint8_t* p = pl + (size_t)i * 20;
+    int64_t lim = (int64_t)1 << 24;
+    uint32_t col;
+    o->x = mclamp((int32_t)rd32(p), -lim, lim);
+    o->y = mclamp((int32_t)rd32(p + 4), -lim, lim);
+    o->u = mclamp((int32_t)rd32(p + 8), -lim, lim);
+    o->v = mclamp((int32_t)rd32(p + 12), -lim, lim);
+    col = rd32(p + 16);
+    o->c[0] = col & 0xFF;
+    o->c[1] = (col >> 8) & 0xFF;
+    o->c[2] = (col >> 16) & 0xFF;
+    o->c[3] = (col >> 24) & 0xFF;
+}
+static void mspan(int64_t u, int64_t dim, int64_t* a, int64_t* b, int64_t* f) {
+    int64_t t = u - 128, i0 = mfdiv(t, 256);
+    *f = t - i0 * 256;
+    *a = mclamp(i0, 0, dim - 1);
+    *b = mclamp(i0 + 1, 0, dim - 1);
+}
+static void mblend(int px, int py, const int64_t c[4], int premul) {
+    size_t idx = ((size_t)py * FB_W + (size_t)px) * 4;
+    int64_t sa = c[3];
+    int k;
+    if (sa == 0) return;
+    if (premul) {
+        for (k = 0; k < 3; k++) {
+            int64_t d = fb[idx + k];
+            int64_t out = c[k] + (d * (255 - sa) + 127) / 255;
+            fb[idx + k] = (uint8_t)mclamp(out, 0, 255);
+        }
+    } else if (sa == 255) {
+        for (k = 0; k < 3; k++) fb[idx + k] = (uint8_t)mclamp(c[k], 0, 255);
+    } else {
+        for (k = 0; k < 3; k++) {
+            int64_t d = fb[idx + k];
+            int64_t out = (c[k] * sa + d * (255 - sa) + 127) / 255;
+            fb[idx + k] = (uint8_t)mclamp(out, 0, 255);
+        }
+    }
+    fb[idx + 3] = 255;
+}
+static void mdraw_tri(mesh_v a, mesh_v b, mesh_v c, const struct texture* tex, int64_t cx0,
+                      int64_t cy0, int64_t cx1, int64_t cy1, int premul) {
+    int64_t area = mcross(a.x, a.y, b.x, b.y, c.x, c.y);
+    int64_t minx, maxx, miny, maxy, px0, px1, py0, py1, px, py;
+    int tlab, tlbc, tlca;
+    if (area == 0) return;
+    if (area < 0) {
+        mesh_v t = b;
+        b = c;
+        c = t;
+        area = -area;
+    }
+    minx = a.x < b.x ? (a.x < c.x ? a.x : c.x) : (b.x < c.x ? b.x : c.x);
+    maxx = a.x > b.x ? (a.x > c.x ? a.x : c.x) : (b.x > c.x ? b.x : c.x);
+    miny = a.y < b.y ? (a.y < c.y ? a.y : c.y) : (b.y < c.y ? b.y : c.y);
+    maxy = a.y > b.y ? (a.y > c.y ? a.y : c.y) : (b.y > c.y ? b.y : c.y);
+    px0 = mfdiv(minx, 256) > cx0 ? mfdiv(minx, 256) : cx0;
+    px1 = (-mfdiv(-maxx, 256)) < cx1 ? (-mfdiv(-maxx, 256)) : cx1;
+    py0 = mfdiv(miny, 256) > cy0 ? mfdiv(miny, 256) : cy0;
+    py1 = (-mfdiv(-maxy, 256)) < cy1 ? (-mfdiv(-maxy, 256)) : cy1;
+    if (px1 <= px0 || py1 <= py0) return;
+    tlab = mtl(a.x, a.y, b.x, b.y);
+    tlbc = mtl(b.x, b.y, c.x, c.y);
+    tlca = mtl(c.x, c.y, a.x, a.y);
+    for (py = py0; py < py1; py++) {
+        int64_t sy = py * 256 + 128;
+        for (px = px0; px < px1; px++) {
+            int64_t sx = px * 256 + 128, w0, w1, w2, bw0, bw1, bw2, col[4];
+            int k;
+            w0 = mcross(b.x, b.y, c.x, c.y, sx, sy);
+            if (w0 < 0 || (w0 == 0 && !tlbc)) continue;
+            w1 = mcross(c.x, c.y, a.x, a.y, sx, sy);
+            if (w1 < 0 || (w1 == 0 && !tlca)) continue;
+            w2 = mcross(a.x, a.y, b.x, b.y, sx, sy);
+            if (w2 < 0 || (w2 == 0 && !tlab)) continue;
+            bw0 = (w0 << 16) / area;
+            bw1 = (w1 << 16) / area;
+            bw2 = (w2 << 16) / area;
+            for (k = 0; k < 4; k++)
+                col[k] = (a.c[k] * bw0 + b.c[k] * bw1 + c.c[k] * bw2 + 32768) >> 16;
+            if (tex) {
+                int64_t u = (a.u * bw0 + b.u * bw1 + c.u * bw2 + 32768) >> 16;
+                int64_t v = (a.v * bw0 + b.v * bw1 + c.v * bw2 + 32768) >> 16;
+                int64_t x0, x1, fx, y0, y1, fy, w;
+                x0 = x1 = fx = y0 = y1 = fy = 0;
+                w = tex->w;
+                mspan(u, tex->w, &x0, &x1, &fx);
+                mspan(v, tex->h, &y0, &y1, &fy);
+                for (k = 0; k < 4; k++) {
+                    int64_t t00 = tex->rgba[((size_t)y0 * w + x0) * 4 + k];
+                    int64_t t10 = tex->rgba[((size_t)y0 * w + x1) * 4 + k];
+                    int64_t t01 = tex->rgba[((size_t)y1 * w + x0) * 4 + k];
+                    int64_t t11 = tex->rgba[((size_t)y1 * w + x1) * 4 + k];
+                    int64_t top = t00 * (256 - fx) + t10 * fx;
+                    int64_t bot = t01 * (256 - fx) + t11 * fx;
+                    int64_t val = (top * (256 - fy) + bot * fy + 32768) >> 16;
+                    col[k] = (val * col[k] + 127) / 255;
+                }
+            }
+            for (k = 0; k < 4; k++) col[k] = mclamp(col[k], 0, 255);
+            mblend((int)px, (int)py, col, premul);
+        }
+    }
+}
+static void mesh_draw(const uint8_t* pl, uint32_t len, uint16_t flags) {
+    uint32_t th, vcount, i;
+    int64_t cx0, cy0, cx1, cy1;
+    const struct texture* tex = NULL;
+    int premul;
+    if (len < 24) return;
+    th = rd32(pl);
+    vcount = rd32(pl + 20);
+    if (vcount < 3 || vcount % 3 != 0 || vcount > 13104 ||
+        (uint64_t)len != 24u + (uint64_t)vcount * 20u)
+        return;
+    if (th != 0) {
+        int k;
+        for (k = 0; k < MAX_TEX; k++)
+            if (texs[k].used && texs[k].handle == th) {
+                tex = &texs[k];
+                break;
+            }
+        if (!tex) return;
+    }
+    cx0 = mclamp((int32_t)rd32(pl + 4), 0, FB_W);
+    cy0 = mclamp((int32_t)rd32(pl + 8), 0, FB_H);
+    cx1 = mclamp((int32_t)rd32(pl + 4) + (int32_t)rd32(pl + 12), 0, FB_W);
+    cy1 = mclamp((int32_t)rd32(pl + 8) + (int32_t)rd32(pl + 16), 0, FB_H);
+    premul = (flags & 1) != 0;
+    for (i = 0; i + 2 < vcount; i += 3) {
+        mesh_v a, b, c;
+        mload(pl + 24, (int)i, &a);
+        mload(pl + 24, (int)(i + 1), &b);
+        mload(pl + 24, (int)(i + 2), &c);
+        mdraw_tri(a, b, c, tex, cx0, cy0, cx1, cy1, premul);
+    }
+}
+
 static void gfx_frame(const uint8_t* p, uint32_t len) {
     uint32_t count, pos, i;
     if (len < 4) return;
@@ -280,10 +438,12 @@ static void gfx_frame(const uint8_t* p, uint32_t len) {
     pos = 4;
     for (i = 0; i < count; i++) {
         uint16_t op;
+        uint16_t cflags;
         uint32_t clen;
         const uint8_t* pl;
         if ((uint64_t)pos + 8 > len) return;
         op = rd16(p + pos);
+        cflags = rd16(p + pos + 2);
         clen = rd32(p + pos + 4);
         pos += 8;
         if ((uint64_t)pos + clen > len) return;
@@ -329,6 +489,9 @@ static void gfx_frame(const uint8_t* p, uint32_t len) {
         case 5: /* GfxPresent */
             memcpy(front, fb, FB_BYTES);
             frames_presented++;
+            break;
+        case 6: /* GfxMesh: textured triangle list (gfx2d v1.1) */
+            mesh_draw(pl, clen, cflags);
             break;
         default:
             break;

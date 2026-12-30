@@ -276,6 +276,7 @@ Colors are `u32` little-endian = `R | G<<8 | B<<16 | A<<24` (alpha 255 = opaque)
 | 3 | `GFX_SPRITE` | `tex:u32, src_x:i32, src_y:i32, src_w:i32, src_h:i32, dst_x:i32, dst_y:i32, dst_w:i32, dst_h:i32, tint:u32, flags:u32` (44 bytes). Nearest-neighbour scaling; `src_w==0||src_h==0` means the whole texture; `flags & 1` = multiply RGB by `tint`; source alpha blended over destination |
 | 4 | `GFX_TEXT` | `x:i32, y:i32, color:u32, scale:i32, len:u32, utf8[len bytes]` — built-in 8x16 bitmap font (ASCII 32..126; other chars drawn as `?`), `scale` clamped to 1..16, alpha-blended |
 | 5 | `GFX_PRESENT` | empty — the frame is complete and is shown; must be the last op that matters |
+| 6 | `GFX_MESH` (v1.1, ADR 0005) | `tex:u32, clip:(x,y,w,h):i32*4, vcount:u32, verts: vcount*20` — `x,y` 24.8 fixed px, `u,v` 24.8 fixed texels, `color:u32`; `tex=0` = solid vertex colour; command `flags&1` = `PREMUL` (colour = tex*vertex/255, `dst = src + dst*(255-a)/255`); `vcount` multiple of 3, ≤ 13104; bilinear clamp, top-left rule, integer-only |
 
 Commands execute in order on the current framebuffer. A frame without `GFX_PRESENT`
 changes the back buffer but is never shown. `EFF_GFX_FRAME` is synchronous. POSIX apps reach
@@ -298,7 +299,8 @@ Default viewport in the headless host: 640x480 (override with `--gfx-size WxH`).
 
 The software renderer (`crates/stepcore-gfx`) is integer-only: nearest sampling, integer
 tint multiply `(c * t) / 255`, source-over alpha blend with integer rounding, fixed 8x16
-font asset. `EFF_GFX_FRAME` payloads are part of the trace, so a replay reproduces the
+font asset. `GFX_MESH` stays integer too (24.8 fixed points, 16.16 barycentric weights,
+8-bit bilinear weights), so the Win98 C host draws the same pixels as the Rust renderer. `EFF_GFX_FRAME` payloads are part of the trace, so a replay reproduces the
 same frame packets; a saved PNG snapshot from replay is byte-identical to the live run.
 
 ## 11. Not in MVP (reserved, must fail with a readable error)

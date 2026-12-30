@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **gfx2d v1.1: `GFX_MESH` (ADR 0005)** — textured triangle lists (24.8 fixed
+  coordinates, per-vertex RGBA, `MESH_FLAG_PREMUL`, clip rect, top-left rule,
+  bilinear clamp, integer-only): the primitive egui-style UIs tessellate to.
+  Implemented in `stepcore-abi` (codec + validation, `encode_mesh`/`parse_mesh`/
+  `mesh_vertex`) and `stepcore-gfx` (`mesh.rs` rasteriser, +1 test group:
+  40 abi / 17 gfx tests), and ported to `hosts/win98/sc98_host.c`. Next: egui
+  adapter + `IN_POINTER` promotion + C parity check (issue #7).
 - **Windows 98 host in the VM**: `hosts/win98/` builds a 32-bit PE (msvcrt GDI host + the
   `stepcore aot` C output, `tools/mkfloppy12.py` floppy, `fix_pe98.py` version stamp);
   `breakout` runs inside a Windows 98 SE QEMU VM (Pentium II, Cirrus, offline):
