@@ -7,14 +7,18 @@
 //!
 //! Protocol (all little-endian):
 //!   BOOT -> EFF_GFX_SIZE(req 1)
-//!   IN_IO_OK(vw,vh) -> EFF_FS_READ("doc.docx", off, 60000) in chunks until EOF
-//!   doc complete -> layout -> render_page(page 0, scale fitted to viewport and
-//!     to ~200k pixels = one effect) -> EFF_GFX_CREATE_TEXTURE(handle 1)
-//!   IN_IO_OK(tex) -> EFF_GFX_FRAME[CLEAR, SPRITE(1), PRESENT] + LOG
-//!   IN_KEY: n/right next page, p/left previous, q/esc exit.
+//!   IN_IO_OK(vw,vh) -> frame "Loading doc.docx..." -> EFF_FS_READ chunks (60 KB)
+//!   doc complete -> frame "Rendering page..." -> layout -> render_page ->
+//!     tile uploads (EFF_GFX_CREATE_TEXTURE, <= 800 KB each, one per step,
+//!     handles 1..=tiles)
+//!   last IN_IO_OK(tile) -> EFF_GFX_FRAME[CLEAR, SPRITE tiles, top bar with
+//!     Prev/Next/Quit buttons, status bar, PRESENT] + LOG
+//!   IN_KEY: n/right next, p/left previous, q/esc exit.
+//!   IN_POINTER (kind 5): hover repaint, click buttons, wheel = page.
 //!
-//! State (0..32 bytes): stage u8, page u16, pages u16, vw u16, vh u16, pgw u16,
-//! pgh u16. Everything else (doc bytes, pixels) is session memory.
+//! State (22 bytes): stage u8, pad, page u16, pages u16, vw u16, vh u16,
+//! pgw u16, pgh u16, tiles u16, tile_i u16, px i16, py i16. Everything else
+//! (doc bytes, pixels) is session memory.
 
 use std::sync::Mutex;
 
@@ -48,6 +52,8 @@ struct St {
     pgh: u16,
     tiles: u16,
     tile_i: u16,
+    px: i16,
+    py: i16,
 }
 
 const ST_WAIT_SIZE: u8 = 1;
@@ -60,7 +66,7 @@ impl St {
         let g = |i: usize| -> u16 {
             if i + 2 <= b.len() { u16::from_le_bytes([b[i], b[i + 1]]) } else { 0 }
         };
-        St { stage: b.first().copied().unwrap_or(0), page: g(2), pages: g(4), vw: g(6), vh: g(8), pgw: g(10), pgh: g(12), tiles: g(14), tile_i: g(16) }
+        St { stage: b.first().copied().unwrap_or(0), page: g(2), pages: g(4), vw: g(6), vh: g(8), pgw: g(10), pgh: g(12), tiles: g(14), tile_i: g(16), px: g(18) as i16, py: g(20) as i16 }
     }
     fn save(&self, out: &mut Vec<u8>) {
         out.clear();
@@ -74,6 +80,8 @@ impl St {
         out.extend_from_slice(&self.pgh.to_le_bytes());
         out.extend_from_slice(&self.tiles.to_le_bytes());
         out.extend_from_slice(&self.tile_i.to_le_bytes());
+        out.extend_from_slice(&self.px.to_le_bytes());
+        out.extend_from_slice(&self.py.to_le_bytes());
     }
 }
 
@@ -116,58 +124,163 @@ impl Mem {
     fn exit(&mut self, code: i32) {
         self.frame(11, 0, &code.to_le_bytes());
     }
-    fn create_texture(&mut self, req: u64, handle: u32, w: u16, h: u16, rgba: &[u8]) {
-        let mut p = Vec::with_capacity(12 + rgba.len());
-        p.extend_from_slice(&handle.to_le_bytes());
-        p.extend_from_slice(&w.to_le_bytes());
-        p.extend_from_slice(&h.to_le_bytes());
-        p.push(1); // RGBA8
-        p.extend_from_slice(&[0, 0, 0]);
-        p.extend_from_slice(rgba);
-        self.frame(18, req, &p);
-    }
-    fn gfx_sprite_frame(&mut self, ss: &St) {
-        let (vw, vh, pw, ph) = (ss.vw, ss.vh, ss.pgw, ss.pgh);
-        let x = ((vw as i32 - pw as i32).max(0)) / 2;
-        let y = ((vh as i32 - ph as i32).max(0)) / 2;
-        let bh = band_h(pw);
-        let n = ss.tiles;
-        let mut fr = Vec::new();
-        fr.extend_from_slice(&(2u32 + n as u32).to_le_bytes()); // CLEAR + n sprites + PRESENT
-        // CLEAR to a dark desk colour
-        fr.extend_from_slice(&1u16.to_le_bytes());
-        fr.extend_from_slice(&0u16.to_le_bytes());
-        fr.extend_from_slice(&4u32.to_le_bytes());
-        fr.extend_from_slice(&[36, 38, 46, 255]);
-        for i in 0..n {
-            let y0 = (i as i32) * (bh as i32);
-            let rows = ((ph as i32) - y0).min(bh as i32);
-            let mut sp = Vec::with_capacity(44);
-            sp.extend_from_slice(&(1 + i as u32).to_le_bytes()); // tex handle
-            for v in [0i32, 0, pw as i32, rows] {
-                sp.extend_from_slice(&v.to_le_bytes()); // src x,y,w,h
-            }
-            for v in [x, y + y0, pw as i32, rows] {
-                sp.extend_from_slice(&v.to_le_bytes()); // dst x,y,w,h
-            }
-            sp.extend_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // tint
-            sp.extend_from_slice(&0u32.to_le_bytes()); // flags
-            fr.extend_from_slice(&3u16.to_le_bytes());
-            fr.extend_from_slice(&0u16.to_le_bytes());
-            fr.extend_from_slice(&(sp.len() as u32).to_le_bytes());
-            fr.extend_from_slice(&sp);
-        }
-        // PRESENT
-        fr.extend_from_slice(&5u16.to_le_bytes());
-        fr.extend_from_slice(&0u16.to_le_bytes());
-        fr.extend_from_slice(&0u32.to_le_bytes());
-        self.frame(15, 0, &fr);
-    }
     fn finish(&mut self) -> (usize, usize) {
         let n = self.eff_n;
         self.eff[0..4].copy_from_slice(&n.to_le_bytes());
         (self.eff.len(), n as usize)
     }
+}
+
+// ---- interface chrome (gfx2d RECT/TEXT, built-in 8x16 ASCII font) --------
+
+const TOP_H: i32 = 36;
+const BOT_H: i32 = 24;
+const BTN_H: i32 = 24;
+const BTN_Y: i32 = 6;
+const GAP: i32 = 8;
+const MARGIN: i32 = 12;
+const COL_DESK: [u8; 4] = [36, 38, 46, 255];
+const COL_BAR: u32 = 0xFF2A1E18; // rgb(24, 30, 42)
+const COL_BTN: u32 = 0xFF684E3E; // rgb(62, 78, 104)
+const COL_BTN_HOV: u32 = 0xFF967056; // rgb(86, 112, 150)
+const COL_TEXT: u32 = 0xFFFF_FFFF;
+const COL_DIM: u32 = 0xFFD6C8BE; // rgb(190, 200, 214)
+
+/// gfx2d frame builder: `[count][op u16, flags u16, len u32, payload]...`.
+struct Cmds {
+    buf: Vec<u8>,
+    n: u32,
+}
+
+impl Cmds {
+    fn new() -> Cmds {
+        let mut buf = Vec::with_capacity(1024);
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        Cmds { buf, n: 0 }
+    }
+    fn push(&mut self, op: u16, flags: u16, p: &[u8]) {
+        self.buf.extend_from_slice(&op.to_le_bytes());
+        self.buf.extend_from_slice(&flags.to_le_bytes());
+        self.buf.extend_from_slice(&(p.len() as u32).to_le_bytes());
+        self.buf.extend_from_slice(p);
+        self.n += 1;
+    }
+    fn clear(&mut self, c: [u8; 4]) {
+        self.push(1, 0, &c);
+    }
+    fn rect(&mut self, x: i32, y: i32, w: i32, h: i32, color: u32) {
+        let mut p = [0u8; 20];
+        p[0..4].copy_from_slice(&x.to_le_bytes());
+        p[4..8].copy_from_slice(&y.to_le_bytes());
+        p[8..12].copy_from_slice(&w.to_le_bytes());
+        p[12..16].copy_from_slice(&h.to_le_bytes());
+        p[16..20].copy_from_slice(&color.to_le_bytes());
+        self.push(2, 0, &p);
+    }
+    fn text(&mut self, x: i32, y: i32, color: u32, scale: i32, s: &str) {
+        let mut p = Vec::with_capacity(20 + s.len());
+        p.extend_from_slice(&x.to_le_bytes());
+        p.extend_from_slice(&y.to_le_bytes());
+        p.extend_from_slice(&color.to_le_bytes());
+        p.extend_from_slice(&scale.to_le_bytes());
+        p.extend_from_slice(&(s.len() as u32).to_le_bytes());
+        p.extend_from_slice(s.as_bytes());
+        self.push(4, 0, &p);
+    }
+    fn sprite(&mut self, tex: u32, sx: i32, sy: i32, sw: i32, sh: i32, dx: i32, dy: i32, dw: i32, dh: i32) {
+        let mut p = [0u8; 44];
+        p[0..4].copy_from_slice(&tex.to_le_bytes());
+        for (i, v) in [sx, sy, sw, sh, dx, dy, dw, dh].iter().enumerate() {
+            p[4 + i * 4..8 + i * 4].copy_from_slice(&v.to_le_bytes());
+        }
+        p[36..40].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes());
+        p[40..44].copy_from_slice(&0u32.to_le_bytes());
+        self.push(3, 0, &p);
+    }
+    fn present(&mut self) {
+        self.push(5, 0, &[]);
+    }
+    fn finish(mut self) -> Vec<u8> {
+        self.buf[0..4].copy_from_slice(&self.n.to_le_bytes());
+        self.buf
+    }
+}
+
+/// (Prev, Next, Quit) rectangles in the top bar for a given viewport width.
+fn btn_rects(vw: u16) -> [(i32, i32, i32, i32); 3] {
+    let qx = vw as i32 - MARGIN - 60;
+    let nx = qx - GAP - 84;
+    let px = nx - GAP - 84;
+    [(px, BTN_Y, 84, BTN_H), (nx, BTN_Y, 84, BTN_H), (qx, BTN_Y, 60, BTN_H)]
+}
+
+fn hit(r: (i32, i32, i32, i32), x: i32, y: i32) -> bool {
+    x >= r.0 && y >= r.1 && x < r.0 + r.2 && y < r.1 + r.3
+}
+
+/// Top-left corner of the page inside the window.
+fn page_pos(ss: &St) -> (i32, i32) {
+    let x = (ss.vw as i32 - ss.pgw as i32).max(0) / 2;
+    let y = TOP_H + (ss.vh as i32 - TOP_H - BOT_H - ss.pgh as i32).max(0) / 2;
+    (x, y)
+}
+
+/// One full frame: desk, page tiles, top bar (title + buttons), status bar.
+/// `mode`: 0 = "Loading doc.docx...", 1 = page, 2 = "Rendering page...".
+fn show_frame(m: &mut Mem, ss: &St, mode: u8) {
+    let (vw, vh) = (ss.vw as i32, ss.vh as i32);
+    let mut c = Cmds::new();
+    c.clear(COL_DESK);
+    let status: String;
+    if mode == 1 && ss.tiles > 0 && ss.pgw > 0 && ss.pgh > 0 {
+        let (x, y) = page_pos(ss);
+        let bh = band_h(ss.pgw);
+        for i in 0..ss.tiles {
+            let y0 = (i as i32) * (bh as i32);
+            let rows = (ss.pgh as i32 - y0).min(bh as i32);
+            if rows <= 0 {
+                break;
+            }
+            c.sprite(1 + i as u32, 0, 0, ss.pgw as i32, rows, x, y + y0, ss.pgw as i32, rows);
+        }
+        status = format!(
+            "Page {} of {}   {}x{}   n/p, buttons or wheel: page   q: quit",
+            ss.page + 1,
+            ss.pages,
+            ss.pgw,
+            ss.pgh
+        );
+    } else {
+        let msg = if mode == 2 { "Rendering page..." } else { "Loading doc.docx..." };
+        let w = msg.len() as i32 * 8;
+        c.text((vw - w).max(0) / 2, TOP_H + (vh - TOP_H - BOT_H).max(0) / 2 - 8, COL_DIM, 1, msg);
+        status = format!("WordCraft engine on StepCore   viewport {}x{}", ss.vw, ss.vh);
+    }
+    if vw >= 220 && vh >= 110 {
+        c.rect(0, 0, vw, TOP_H, COL_BAR);
+        c.text(MARGIN, 10, COL_TEXT, 1, "WordCraft");
+        let btns = btn_rects(ss.vw);
+        let labels = ["< Prev", "Next >", "Quit"];
+        for (r, lab) in btns.iter().zip(labels.iter()) {
+            let hov = hit(*r, ss.px as i32, ss.py as i32);
+            c.rect(r.0, r.1, r.2, r.3, if hov { COL_BTN_HOV } else { COL_BTN });
+            c.text(r.0 + (r.2 - lab.len() as i32 * 8) / 2, r.1 + 4, COL_TEXT, 1, lab);
+        }
+        c.rect(0, vh - BOT_H, vw, BOT_H, COL_BAR);
+        c.text(MARGIN, vh - BOT_H + 4, COL_DIM, 1, &status);
+    }
+    c.present();
+    m.frame(15, 0, &c.finish());
+}
+
+fn go_page(m: &mut Mem, ss: &mut St, delta: i32) -> Result<(), String> {
+    let t = ss.page as i32 + delta;
+    if t >= 0 && t < ss.pages as i32 {
+        start_render(m, ss, t as usize)?;
+    } else {
+        show_frame(m, ss, 1);
+    }
+    Ok(())
 }
 
 // --- no JS, no imports ----------------------------------------------------
@@ -216,6 +329,7 @@ fn start_read(m: &mut Mem, ss: &mut St) {
 }
 
 fn start_render(m: &mut Mem, ss: &mut St, want_page: usize) -> Result<(), String> {
+    show_frame(m, ss, 2);
     let doc = wordcraft_docx::read(&m.doc).map_err(|e| format!("docx: {e}"))?;
     let lo = wordcraft_layout::LayoutOptions::default();
     let mut cache = wordcraft_layout::LayoutCache::new();
@@ -227,8 +341,8 @@ fn start_render(m: &mut Mem, ss: &mut St, want_page: usize) -> Result<(), String
     let pi = want_page.min(n - 1);
     let pg = &laid.pages[pi];
     let (pw, ph) = (pg.w.max(1.0), pg.h.max(1.0));
-    let avail_w = (ss.vw as f32 - 24.0).max(64.0);
-    let avail_h = (ss.vh as f32 - 24.0).max(64.0);
+    let avail_w = (ss.vw as f32 - 2.0 * MARGIN as f32).max(64.0);
+    let avail_h = (ss.vh as f32 - TOP_H as f32 - BOT_H as f32 - 2.0 * MARGIN as f32).max(64.0);
     let mut scale = (avail_w / pw).min(avail_h / ph);
     // Keep the whole page raster bounded (memory + time); the page is sent in
     // horizontal tiles, one CREATE_TEXTURE per step (each <= 800 KiB).
@@ -282,6 +396,7 @@ fn handle(m: &mut Mem, ss: &mut St, kind: u16, req: u64, pl: &[u8]) -> Result<()
                     ss.vw = w;
                     ss.vh = h;
                     m.log(2, &format!("wordcraft: viewport {w}x{h}, reading doc.docx"));
+                    show_frame(m, ss, 0);
                     start_read(m, ss);
                 }
                 ST_WAIT_READ => {
@@ -303,9 +418,9 @@ fn handle(m: &mut Mem, ss: &mut St, kind: u16, req: u64, pl: &[u8]) -> Result<()
                         ss.tile_i += 1;
                         emit_tile(m, ss);
                     } else {
-                        m.gfx_sprite_frame(ss);
-                        m.log(2, &format!("wordcraft: page {}/{} on screen ({}x{})", ss.page + 1, ss.pages, ss.pgw, ss.pgh));
                         ss.stage = ST_SHOW;
+                        show_frame(m, ss, 1);
+                        m.log(2, &format!("wordcraft: page {}/{} on screen ({}x{})", ss.page + 1, ss.pages, ss.pgw, ss.pgh));
                     }
                 }
                 _ => {
@@ -341,6 +456,43 @@ fn handle(m: &mut Mem, ss: &mut St, kind: u16, req: u64, pl: &[u8]) -> Result<()
                             // 'q' / ESC
                             m.log(2, "wordcraft: quit");
                             m.exit(0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        5 => {
+            // IN_POINTER: event, buttons, x, y, dx, dy
+            if pl.len() >= 20 {
+                let ev = pl[0];
+                let x = i32::from_le_bytes([pl[4], pl[5], pl[6], pl[7]]);
+                let y = i32::from_le_bytes([pl[8], pl[9], pl[10], pl[11]]);
+                let dy = i32::from_le_bytes([pl[16], pl[17], pl[18], pl[19]]);
+                ss.px = x.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                ss.py = y.clamp(i16::MIN as i32, i16::MAX as i32) as i16;
+                if ss.stage == ST_SHOW {
+                    match ev {
+                        1 | 3 => show_frame(m, ss, 1),
+                        2 => {
+                            let b = btn_rects(ss.vw);
+                            if hit(b[0], x, y) {
+                                go_page(m, ss, -1)?;
+                            } else if hit(b[1], x, y) {
+                                go_page(m, ss, 1)?;
+                            } else if hit(b[2], x, y) {
+                                m.log(2, "wordcraft: quit (button)");
+                                m.exit(0);
+                            } else {
+                                show_frame(m, ss, 1);
+                            }
+                        }
+                        4 => {
+                            if dy > 0 {
+                                go_page(m, ss, -1)?;
+                            } else if dy < 0 {
+                                go_page(m, ss, 1)?;
+                            }
                         }
                         _ => {}
                     }

@@ -370,8 +370,8 @@ tick 16
 tick 16
 ' > "$TMP/wc.script"
   OUT="$("$BIN" run "$WC_WASM" --gfx --gfx-size 1024x768 --shot "$TMP/wc/page.png" --script "$TMP/wc.script" --sandbox "$TMP/wc" --json 2>&1)"
-  echo "$OUT" | grep -q '"frames_presented":1' && echo "$OUT" | grep -q 'page 1/2 rendered (527x744'
-  check "wordcraft: docx -> layout -> render -> 2 tiles -> frame (527x744)" $? "$OUT"
+  echo "$OUT" | grep -q '"frames_presented":3' && echo "$OUT" | grep -q 'page 1/2 rendered (484x684'
+  check "wordcraft: docx -> layout -> render -> 2 tiles -> UI frame (484x684)" $? "$OUT"
   echo "$OUT" | grep -q '"fault":null'
   check "wordcraft: no fault" $? "$OUT"
   "$BIN" run "$WC_WASM" --gfx --gfx-size 1024x768 --shot "$TMP/wc/page2.png" --script "$TMP/wc.script" --sandbox "$TMP/wc" --json >/dev/null 2>&1
@@ -389,8 +389,15 @@ key n
 '; printf 'tick 16
 %.0s' 1 2 3 4 5 6 7 8 9 10; } > "$TMP/wc-nav.script"
   OUT="$("$BIN" run "$WC_WASM" --gfx --gfx-size 1024x768 --shot "$TMP/wc/p2.png" --script "$TMP/wc-nav.script" --sandbox "$TMP/wc" --json 2>&1)"
-  echo "$OUT" | grep -q 'page 2/2 on screen' && echo "$OUT" | grep -q '"frames_presented":2'
+  echo "$OUT" | grep -q 'page 2/2 on screen' && echo "$OUT" | grep -q '"frames_presented":5'
   check "wordcraft: key n turns to page 2" $? "$OUT"
+  { printf 'tick 16
+%.0s' 1 2 3 4 5 6 7 8; printf 'click 900 18
+'; printf 'tick 16
+%.0s' 1 2 3 4 5 6 7 8 9 10; } > "$TMP/wc-click.script"
+  OUT="$("$BIN" run "$WC_WASM" --gfx --gfx-size 1024x768 --shot "$TMP/wc/click.png" --script "$TMP/wc-click.script" --sandbox "$TMP/wc" --json 2>&1)"
+  echo "$OUT" | grep -q 'page 2/2 on screen' && echo "$OUT" | grep -q '"fault":null'
+  check "wordcraft: pointer click on the Next button turns to page 2" $? "$OUT"
 else
   echo "SKIP wordcraft module checks (need dist/wordcraft.wasm and python)"
 fi

@@ -16,6 +16,16 @@
   1.74 s (353×456, 1 tile); 2-page demo at 1024×768 in 1.63 s (527×744, scale 0.88, 2 tiles);
   `key n` / `key p` paging 1→2→1 in 35 steps / 3 frames. No AOT image and no Win98 host yet
   (the C host's memory window is 64 MB; the module starts at 130 pages / 8.3 MB).
+  *Follow-up in the same change:* module draws a gfx2d viewer chrome (top bar with `WordCraft`
+  + `< Prev` / `Next >` / `Quit` buttons and hover, status bar, `Loading/Rendering` frames) and
+  speaks `IN_POINTER` — ABI now defines kind 5 (`event, buttons, x, y, dx, dy`: 20 B,
+  `encode_pointer`/`parse_pointer`, `pointer::{MOVE,DOWN,UP,WHEEL,BUTTON_*}`), runtime
+  `push_pointer`, `stepcore-window` mouse (move/down/up/wheel), script commands
+  `pointer move|down|up X Y`, `click X Y`, `wheel DY`; conformance +1 (49/49: click on Next
+  turns to page 2). Module rebuilt with `--max-memory=64MiB` (= `AOT_MAX_PAGES` 1024): 130→1024
+  pages, page 484×684 at 1024×768 (2 tiles), 2.29 s / 17 steps / 3 frames; 00-control at
+  640×480: 306×396, 1.05 s. `stepcore aot dist/wordcraft.wasm` now accepts it and emits
+  250 MB of C (7.4 M lines) in ~5 s; `hosts/win98` gained `EFF_FS_READ` + dynamic reply buffers.
 - **gfx2d v1.1: `GFX_MESH` (ADR 0005)** — textured triangle lists (24.8 fixed
   coordinates, per-vertex RGBA, `MESH_FLAG_PREMUL`, clip rect, top-left rule,
   bilinear clamp, integer-only): the primitive egui-style UIs tessellate to.

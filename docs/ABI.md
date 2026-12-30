@@ -29,7 +29,7 @@ effect         = same layout as input_frame
 | 2 | `IN_TICK` | `dt_ms:u32, now_ms:u64` — 12 bytes; virtual monotonic clock |
 | 3 | `IN_KEY` | `code:u32, mods:u32` — 8 bytes (code: ASCII/Unicode codepoint for printable keys, else one of `KEY_*` below) |
 | 4 | `IN_TEXT` | UTF-8 bytes |
-| 5 | `IN_POINTER` | reserved (event kind u8, x i32, y i32, buttons u16) |
+| 5 | `IN_POINTER` (gfx2d) | `event:u8, buttons:u8, pad:u16, x:i32, y:i32, dx:i32, dy:i32` — 20 bytes. `event`: 1=move, 2=down, 3=up, 4=wheel; `buttons` = mask held after the event (bit 0 left, bit 1 right, bit 2 middle); `x,y` framebuffer pixels; wheel deltas in `dx,dy` (dy>0 = up). Helpers `stepcore_abi::{encode_pointer, parse_pointer}`, `pointer::{MOVE,DOWN,UP,WHEEL,BUTTON_*}`. Sent by `stepcore-window` (mouse) and the script commands `pointer move|down|up X Y`, `click X Y`, `wheel DY` |
 | 6 | `IN_GAMEPAD` | reserved |
 | 7 | `IN_IO_OK` | reply payload (bytes); empty means "success, nothing returned" |
 | 8 | `IN_IO_ERR` | `code:u32, msg:utf8...`; codes: 1=timeout, 2=cancelled, 3=denied, 4=not_found, 5=io, 6=unsupported, 7=backpressure |

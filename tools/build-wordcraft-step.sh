@@ -27,7 +27,7 @@ echo "[wc] crate copied to $REF/crates/wordcraft-stepcore"
 
 cd "$REF"
 CARGO_TARGET_DIR="$TG" \
-RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=mvp -C link-arg=--max-memory=536870912" \
+RUSTFLAGS="${RUSTFLAGS:-} -C target-cpu=mvp -C link-arg=--max-memory=67108864" \
   cargo build -p wordcraft-stepcore --target wasm32-unknown-unknown --release
 
 WASM="$TG/wasm32-unknown-unknown/release/wordcraft_stepcore.wasm"
@@ -45,7 +45,7 @@ cat > "$OUT/wordcraft.manifest.json" <<'EOF'
   "optional_profiles": [],
   "allow_paths": ["."],
   "allow_net": [],
-  "budget": { "mem_bytes": 536870912, "step_us": 7200000 }
+  "budget": { "mem_bytes": 67108864, "step_us": 7200000 }
 }
 EOF
 ls -la "$OUT/wordcraft.wasm"

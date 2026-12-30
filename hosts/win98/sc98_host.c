@@ -83,7 +83,7 @@ struct pend {
     uint16_t flags;
     uint64_t req;
     uint32_t len;
-    uint8_t payload[16];
+    uint8_t* payload; /* malloc'd copy (IN_IO_OK replies up to 60000 bytes) */
 };
 static struct pend pendq[PEND_CAP];
 static int pend_head = 0, pend_tail = 0;
@@ -503,7 +503,6 @@ static void gfx_frame(const uint8_t* p, uint32_t len) {
 static void pend_push(uint16_t kind, uint64_t req, const uint8_t* payload,
                       uint32_t len) {
     struct pend* e;
-    if (len > sizeof e->payload) len = sizeof e->payload;
     if (pend_tail - pend_head >= PEND_CAP) {
         printf("[host] pending replies overflow, dropping one\n");
         return;
@@ -513,7 +512,8 @@ static void pend_push(uint16_t kind, uint64_t req, const uint8_t* payload,
     e->flags = 0;
     e->req = req;
     e->len = len;
-    if (len) memcpy(e->payload, payload, len);
+    e->payload = len ? (uint8_t*)malloc(len) : NULL;
+    if (e->payload) memcpy(e->payload, payload, len);
     pend_tail++;
 }
 
@@ -525,6 +525,49 @@ static void pend_err(uint64_t req, uint32_t code, const char* msg) {
     wr32(ep, code);
     memcpy(ep + 4, msg, ml);
     pend_push(8 /* IN_IO_ERR */, req, ep, 4 + ml);
+}
+
+/* EFF_FS_READ reply: the file is opened relative to the current directory.
+ * At most 60000 bytes per call (STEP_IN_CAP = 65536 minus the frame header);
+ * a short/empty reply is the module's EOF. */
+static void fs_read_reply(uint64_t req, const char* path, uint64_t off, uint32_t want) {
+    FILE* f;
+    long sz;
+    uint32_t cap = want > 60000 ? 60000 : want;
+    uint8_t* buf;
+    size_t n;
+    f = fopen(path, "rb");
+    if (!f) {
+        pend_err(req, 4 /* NOT_FOUND */, "fs_read: cannot open");
+        return;
+    }
+    if (fseek(f, 0, SEEK_END) != 0) {
+        fclose(f);
+        pend_err(req, 5 /* IO */, "fs_read: seek");
+        return;
+    }
+    sz = ftell(f);
+    if (sz < 0) sz = 0;
+    if (off >= (uint64_t)sz || cap == 0) {
+        fclose(f);
+        pend_push(7 /* IN_IO_OK */, req, NULL, 0);
+        return;
+    }
+    if (fseek(f, (long)off, SEEK_SET) != 0) {
+        fclose(f);
+        pend_err(req, 5 /* IO */, "fs_read: seek");
+        return;
+    }
+    buf = (uint8_t*)malloc(cap);
+    if (!buf) {
+        fclose(f);
+        pend_err(req, 1, "fs_read: oom");
+        return;
+    }
+    n = fread(buf, 1, cap, f);
+    fclose(f);
+    pend_push(7 /* IN_IO_OK */, req, buf, (uint32_t)n);
+    free(buf);
 }
 
 static void create_texture(const uint8_t* pl, uint32_t plen, uint64_t req) {
@@ -634,6 +677,29 @@ static void handle_effects(uint32_t eff_ptr, uint32_t eff_len) {
                 printf("[log:%u] %.*s\n", (unsigned)pl[0], (int)(plen - 1),
                        (const char*)(pl + 1));
             break;
+        case 2: { /* EFF_FS_READ: path_len:u16, path, offset:u64, len:u32 */
+            uint32_t pn;
+            char path[260];
+            uint64_t off = 0;
+            uint32_t want;
+            int bi;
+            if (plen < 2) {
+                pend_err(req, 6, "fs_read: short");
+                break;
+            }
+            pn = rd16(pl);
+            if (plen != 2 + pn + 12 || pn >= sizeof path) {
+                pend_err(req, 6, "fs_read: bad payload");
+                break;
+            }
+            memcpy(path, pl + 2, pn);
+            path[pn] = 0;
+            for (bi = 0; bi < 8; bi++)
+                off |= ((uint64_t)pl[2 + pn + bi]) << (8 * bi);
+            want = rd32(pl + 2 + pn + 8);
+            fs_read_reply(req, path, off, want);
+            break;
+        }
         case 11: /* EFF_EXIT: code:i32 */
             if (plen >= 4) g_exit_code = (int)rd32(pl);
             g_done = 1;
@@ -725,8 +791,10 @@ static void run_frame(uint16_t kind, uint16_t flags, uint64_t req,
     deliver_frame(kind, flags, req, payload, plen);
     while (!g_done && !g_faulted && pend_head != pend_tail) {
         struct pend e = pendq[pend_head % PEND_CAP];
+        pendq[pend_head % PEND_CAP].payload = NULL;
         pend_head++;
         deliver_frame(e.kind, e.flags, e.req, e.payload, e.len);
+        free(e.payload);
     }
 }
 

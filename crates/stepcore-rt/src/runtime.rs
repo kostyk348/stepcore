@@ -334,6 +334,11 @@ impl Runtime {
         self.push_frame(input::TEXT, 0, text.as_bytes());
     }
 
+    pub fn push_pointer(&mut self, event: u8, buttons: u8, x: i32, y: i32, dx: i32, dy: i32) {
+        let p = stepcore_abi::encode_pointer(event, buttons, x, y, dx, dy);
+        self.push_frame(input::POINTER, 0, &p);
+    }
+
     pub fn push_budget_pressure(&mut self, level: u8) {
         let mut p = [0u8; 9];
         p[0] = level;

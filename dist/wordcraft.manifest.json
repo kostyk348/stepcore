@@ -8,5 +8,5 @@
   "optional_profiles": [],
   "allow_paths": ["."],
   "allow_net": [],
-  "budget": { "mem_bytes": 536870912, "step_us": 7200000 }
+  "budget": { "mem_bytes": 67108864, "step_us": 7200000 }
 }

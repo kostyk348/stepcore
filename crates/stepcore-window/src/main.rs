@@ -5,7 +5,8 @@
 //!
 //! Events: 60 Hz virtual ticks (IN_TICK dt=16), keyboard → IN_KEY (arrows,
 //! Enter, Esc, Backspace, Tab, Delete, Home/End/PageUp/PageDown, Space,
-//! printable characters), window close → process stops.
+//! printable characters), pointer → IN_POINTER (move / down / up / wheel),
+//! window close → process stops.
 //! This host is the only crate in the workspace with external dependencies
 //! (winit + softbuffer, desktop GUI only); the runtime, interpreter, ABI and
 //! renderer stay dependency-free.
@@ -41,6 +42,8 @@ struct App {
     drawn_presents: u64,
     next_tick: Instant,
     finished: bool,
+    cursor: (i32, i32),
+    buttons: u8,
 }
 
 struct WindowGfx {
@@ -176,6 +179,16 @@ impl App {
     fn key(&mut self, code: u32) {
         if let Some(rt) = self.runtime.as_mut() {
             rt.push_key(code, 0);
+            let _ = rt.pump();
+        }
+    }
+
+    /// Send an IN_POINTER frame (event, current cursor, held buttons, wheel deltas).
+    fn pointer(&mut self, event: u8, dx: i32, dy: i32) {
+        let (x, y) = self.cursor;
+        let buttons = self.buttons;
+        if let Some(rt) = self.runtime.as_mut() {
+            rt.push_pointer(event, buttons, x, y, dx, dy);
             let _ = rt.pump();
         }
     }
@@ -316,6 +329,57 @@ impl ApplicationHandler for App {
                 }
                 self.maybe_exit(event_loop);
             }
+            WindowEvent::CursorMoved { position, .. } => {
+                let (x, y) = (position.x.round() as i32, position.y.round() as i32);
+                if self.cursor != (x, y) {
+                    self.cursor = (x, y);
+                    self.pointer(stepcore_abi::pointer::MOVE, 0, 0);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                self.maybe_exit(event_loop);
+            }
+            WindowEvent::MouseInput { state, button, .. } => {
+                let bit = match button {
+                    winit::event::MouseButton::Left => stepcore_abi::pointer::BUTTON_LEFT,
+                    winit::event::MouseButton::Right => stepcore_abi::pointer::BUTTON_RIGHT,
+                    winit::event::MouseButton::Middle => stepcore_abi::pointer::BUTTON_MIDDLE,
+                    _ => 0,
+                };
+                if bit != 0 {
+                    let ev = match state {
+                        ElementState::Pressed => {
+                            self.buttons |= bit;
+                            stepcore_abi::pointer::DOWN
+                        }
+                        ElementState::Released => {
+                            self.buttons &= !bit;
+                            stepcore_abi::pointer::UP
+                        }
+                    };
+                    self.pointer(ev, 0, 0);
+                    if let Some(w) = &self.window {
+                        w.request_redraw();
+                    }
+                }
+                self.maybe_exit(event_loop);
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let (dx, dy) = match delta {
+                    winit::event::MouseScrollDelta::LineDelta(x, y) => {
+                        (x.round() as i32 * 60, y.round() as i32 * 60)
+                    }
+                    winit::event::MouseScrollDelta::PixelDelta(p) => {
+                        (p.x.round() as i32, p.y.round() as i32)
+                    }
+                };
+                self.pointer(stepcore_abi::pointer::WHEEL, dx, dy);
+                if let Some(w) = &self.window {
+                    w.request_redraw();
+                }
+                self.maybe_exit(event_loop);
+            }
             WindowEvent::RedrawRequested => {
                 self.tick();
                 self.run_pump();
@@ -414,6 +478,8 @@ fn main() {
         drawn_presents: 0,
         next_tick: Instant::now() + Duration::from_millis(16),
         finished: false,
+        cursor: (0, 0),
+        buttons: 0,
     };
 
     let event_loop = match EventLoop::new() {

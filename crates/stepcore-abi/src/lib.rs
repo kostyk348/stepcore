@@ -29,6 +29,8 @@ pub const BOOT_PAYLOAD_LEN: usize = 2 + 2 + 8 + 8 + 4;
 pub const TICK_PAYLOAD_LEN: usize = 12;
 /// Size of the `IN_KEY` payload (`code:u32, mods:u32`).
 pub const KEY_PAYLOAD_LEN: usize = 8;
+/// Size of the `IN_POINTER` payload (`event:u8, buttons:u8, pad:u16, x:i32, y:i32, dx:i32, dy:i32`).
+pub const POINTER_PAYLOAD_LEN: usize = 20;
 /// Size of the `IN_BUDGET_PRESSURE` payload (`level:u8, free_bytes:u64`).
 pub const BUDGET_PRESSURE_PAYLOAD_LEN: usize = 9;
 /// Size of the `IN_LIFECYCLE` payload (`event:u32`).
@@ -63,6 +65,63 @@ pub mod input {
     pub const NET_EVENT: u16 = 9;
     pub const BUDGET_PRESSURE: u16 = 10;
     pub const LIFECYCLE: u16 = 11;
+}
+
+/// `IN_POINTER` event kinds and button bits (gfx2d pointer input, ADR 0005).
+/// Payload: `event:u8, buttons:u8, pad:u16, x:i32, y:i32, dx:i32, dy:i32` (20 bytes).
+/// `x,y` are framebuffer pixels; `buttons` is the mask held after the event
+/// (bit 0 left, bit 1 right, bit 2 middle); `dx,dy` carry wheel motion (dy>0 = up).
+pub mod pointer {
+    pub const MOVE: u8 = 1;
+    pub const DOWN: u8 = 2;
+    pub const UP: u8 = 3;
+    pub const WHEEL: u8 = 4;
+    pub const BUTTON_LEFT: u8 = 1;
+    pub const BUTTON_RIGHT: u8 = 2;
+    pub const BUTTON_MIDDLE: u8 = 4;
+}
+
+/// Decoded `IN_POINTER` payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerEvent {
+    pub event: u8,
+    pub buttons: u8,
+    pub x: i32,
+    pub y: i32,
+    pub dx: i32,
+    pub dy: i32,
+}
+
+/// Encode an `IN_POINTER` payload.
+pub fn encode_pointer(event: u8, buttons: u8, x: i32, y: i32, dx: i32, dy: i32) -> [u8; POINTER_PAYLOAD_LEN] {
+    let mut p = [0u8; POINTER_PAYLOAD_LEN];
+    p[0] = event;
+    p[1] = buttons;
+    p[4..8].copy_from_slice(&x.to_le_bytes());
+    p[8..12].copy_from_slice(&y.to_le_bytes());
+    p[12..16].copy_from_slice(&dx.to_le_bytes());
+    p[16..20].copy_from_slice(&dy.to_le_bytes());
+    p
+}
+
+/// Strict decode of an `IN_POINTER` payload.
+pub fn parse_pointer(payload: &[u8]) -> Result<PointerEvent, AbiError> {
+    if payload.len() != POINTER_PAYLOAD_LEN {
+        return Err(AbiError::new(format!(
+            "pointer: payload must be {} bytes, got {}",
+            POINTER_PAYLOAD_LEN,
+            payload.len()
+        )));
+    }
+    let g = |o: usize| i32::from_le_bytes([payload[o], payload[o + 1], payload[o + 2], payload[o + 3]]);
+    Ok(PointerEvent {
+        event: payload[0],
+        buttons: payload[1],
+        x: g(4),
+        y: g(8),
+        dx: g(12),
+        dy: g(16),
+    })
 }
 
 /// Effect kinds (`kind` field of an effect).

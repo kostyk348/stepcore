@@ -429,6 +429,9 @@ fn run_script(
             Cmd::Eof => rt.stdin_eof(),
             Cmd::Pressure(l) => rt.push_budget_pressure(*l),
             Cmd::Lifecycle(e) => rt.push_lifecycle(*e),
+            Cmd::Pointer { event, buttons, x, y, dx, dy } => {
+                rt.push_pointer(*event, *buttons, *x, *y, *dx, *dy)
+            }
         }
         let _ = pump_once!();
     }

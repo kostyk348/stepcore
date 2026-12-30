@@ -9,6 +9,9 @@
 //!   eof                 console EOF
 //!   pressure LEVEL      IN_BUDGET_PRESSURE (low|medium|critical)
 //!   lifecycle EVENT     IN_LIFECYCLE (pause|resume|terminate|focus_lost|focus_gain)
+//!   pointer move|down|up X Y  IN_POINTER at pixel (x,y) (down = left button)
+//!   click X Y           IN_POINTER move + down + up at (x,y)
+//!   wheel DY            IN_POINTER wheel (dy>0 = up)
 //! Escapes in TEXT/KEY: \n \r \t \e \xNN \\ \" ; optional surrounding quotes.
 
 use stepcore_abi::key as keycodes;
@@ -22,6 +25,7 @@ pub enum Cmd {
     Eof,
     Pressure(u8),
     Lifecycle(u32),
+    Pointer { event: u8, buttons: u8, x: i32, y: i32, dx: i32, dy: i32 },
 }
 
 pub fn unescape(s: &str) -> Result<Vec<u8>, String> {
@@ -197,6 +201,47 @@ pub fn parse_script(text: &str) -> Result<Vec<Cmd>, String> {
                     _ => return Err(err(format!("bad lifecycle '{rest}'"))),
                 };
                 Cmd::Lifecycle(ev)
+            }
+            "pointer" => {
+                let mut it = rest.split_whitespace();
+                let kind = it.next().unwrap_or("");
+                let x: i32 = it
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| err(format!("pointer {kind} needs X")))?;
+                let y: i32 = it
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| err(format!("pointer {kind} needs Y")))?;
+                let (event, buttons) = match kind {
+                    "move" => (stepcore_abi::pointer::MOVE, 0),
+                    "down" => (stepcore_abi::pointer::DOWN, stepcore_abi::pointer::BUTTON_LEFT),
+                    "up" => (stepcore_abi::pointer::UP, 0),
+                    _ => return Err(err(format!("bad pointer kind '{kind}' (move|down|up)"))),
+                };
+                Cmd::Pointer { event, buttons, x, y, dx: 0, dy: 0 }
+            }
+            "click" => {
+                let mut it = rest.split_whitespace();
+                let x: i32 = it
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| err("click needs X".into()))?;
+                let y: i32 = it
+                    .next()
+                    .and_then(|s| s.parse().ok())
+                    .ok_or_else(|| err("click needs Y".into()))?;
+                let b = stepcore_abi::pointer::BUTTON_LEFT;
+                out.push(Cmd::Pointer { event: stepcore_abi::pointer::MOVE, buttons: 0, x, y, dx: 0, dy: 0 });
+                out.push(Cmd::Pointer { event: stepcore_abi::pointer::DOWN, buttons: b, x, y, dx: 0, dy: 0 });
+                out.push(Cmd::Pointer { event: stepcore_abi::pointer::UP, buttons: 0, x, y, dx: 0, dy: 0 });
+                continue;
+            }
+            "wheel" => {
+                let dy: i32 = rest
+                    .parse()
+                    .map_err(|e| err(format!("bad wheel dy '{rest}': {e}")))?;
+                Cmd::Pointer { event: stepcore_abi::pointer::WHEEL, buttons: 0, x: 0, y: 0, dx: 0, dy }
             }
             other => return Err(err(format!("unknown command '{other}'"))),
         };
