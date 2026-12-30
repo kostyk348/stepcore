@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Windows 98 host in the VM**: `hosts/win98/` builds a 32-bit PE (msvcrt GDI host + the
+  `stepcore aot` C output, `tools/mkfloppy12.py` floppy, `fix_pe98.py` version stamp);
+  `breakout` runs inside a Windows 98 SE QEMU VM (Pentium II, Cirrus, offline):
+  `docs/shots/win98-breakout.png`, `docs/gifs/win98-breakout.gif`; `docs/VM.md` documents the
+  setup. `hosts/win98/build.sh` now needs an i686 **msvcrt** GCC (WinLibs) — zig's
+  windows-gnu links UCRT, which Win98 lacks.
+
 ## 0.6.0 — 2026-12-29
 
 AOT cache in `dist/aot/`, automatic native pickup, parity on all six apps, `budget --aot` (issue #4).

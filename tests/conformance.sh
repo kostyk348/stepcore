@@ -322,11 +322,10 @@ else
 fi
 
 # --- 3d. Win98 host (x86 32-bit GDI) vs Rust runtime: pixel parity -------------
-ZIGBIN="${ZIG:-}"
-if [ -z "$ZIGBIN" ] && command -v zig >/dev/null 2>&1; then ZIGBIN="$(command -v zig)"; fi
-if [ -z "$ZIGBIN" ] && [ -x "../_tools/zig-x86_64-windows-0.17.1/zig.exe" ]; then ZIGBIN="../_tools/zig-x86_64-windows-0.17.1/zig.exe"; fi
+CCW98="${WIN98_CC:-}"
+if [ -z "$CCW98" ] && [ -x "../_tools/winlibs-i686/bin/gcc.exe" ]; then CCW98="../_tools/winlibs-i686/bin/gcc.exe"; fi
 PYBIN="$(command -v python || true)"
-if [ -n "$ZIGBIN" ] && [ -n "$PYBIN" ]; then
+if [ -n "$CCW98" ] && [ -n "$PYBIN" ]; then
   cat > "$TMP/w98.script" <<'EOF2'
 tick 16
 tick 16
@@ -338,7 +337,7 @@ key left
 tick 16
 tick 16
 EOF2
-  ZIG="$ZIGBIN" bash hosts/win98/build.sh dist/breakout.wasm "$TMP/breakout98.exe" > "$TMP/w98-build.out" 2>&1
+  WIN98_CC="$CCW98" bash hosts/win98/build.sh dist/breakout.wasm "$TMP/breakout98.exe" > "$TMP/w98-build.out" 2>&1
   check "win98 host: breakout.wasm -> aot C -> x86 GDI exe" $? "$(tail -3 "$TMP/w98-build.out")"
   "$TMP/breakout98.exe" --selftest "$TMP/w98.script" "$TMP/w98.bmp" > "$TMP/w98-run.out" 2>&1
   grep -q "fault=0" "$TMP/w98-run.out" && grep -q "exit=0" "$TMP/w98-run.out"
@@ -348,7 +347,7 @@ EOF2
   grep -q "diff_pixels=0 " "$TMP/w98-cmp.out"
   check "win98 host: framebuffer pixel-identical to the Rust runtime" $? "$(cat "$TMP/w98-cmp.out")"
 else
-  echo "SKIP win98 host checks (need zig and python)"
+  echo "SKIP win98 host checks (need an i686 msvcrt gcc via WIN98_CC or ../_tools/winlibs-i686, and python)"
 fi
 
 # --- 4. budget report --------------------------------------------------------

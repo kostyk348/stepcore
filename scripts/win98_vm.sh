@@ -34,13 +34,14 @@ find_qemu() {
            "$LOCALAPPDATA/Programs/qemu/qemu-system-i386.exe"; do
     if [ -x "$p" ]; then echo "$p"; return; fi
   done
+  [ -x "$HOME/qemu/qemu-system-i386.exe" ] && { echo "$HOME/qemu/qemu-system-i386.exe"; return; }
   return 1
 }
 
 # Era-typical Windows 98 SE gaming box (circa 1999): Pentium II, 64 MB RAM,
 # Cirrus GD5446 VGA (Win98 has built-in drivers), Sound Blaster 16, no net.
 era_args() {
-  echo "-M pc -cpu pentium2 -m 64 -vga cirrus -nic none"
+  echo "-M pc,vmport=off -cpu pentium2 -m 256 -vga cirrus -nic none -rtc base=localtime"
 }
 
 cmd_check() {
@@ -61,7 +62,7 @@ cmd_img() {
   local q
   q="$(find_qemu)" || { echo "qemu not found" >&2; return 1; }
   mkdir -p "$(dirname "$IMAGE")"
-  "${q%qemu-system-i386*}qemu-img" create -f qcow2 "$IMAGE" 2G
+  "${q%qemu-system-i386*}qemu-img.exe" create -f qcow2 "$IMAGE" 2G
 }
 
 cmd_run() {
@@ -70,32 +71,42 @@ cmd_run() {
   [ -f "$IMAGE" ] || { echo "image $IMAGE missing — see scripts/win98_vm.sh img + docs/VM.md" >&2; return 2; }
   mkdir -p "$share"
   # shellcheck disable=SC2086
+  # file exchange is a 1.44 MB floppy (vvfat / a second IDE disk do not come up in Win98):
+  #   python tools/mkfloppy12.py win98/floppy.img hosts/win98/build/breakout98w.exe:GAME98.EXE
+  # shellcheck disable=SC2086
   "$q" $(era_args) ${QEMU_EXTRA:-} \
     -drive "file=$IMAGE,format=qcow2,if=ide,index=0" \
-    -drive "file=fat:rw:$share,format=raw,if=ide,index=2" \
+    -fda "$ROOT/win98/floppy.img" \
     -boot c
 }
 
 # Send one HMP command to the monitor TCP port and print the answer.
 mon() {
   local cmd="$1"
-  MSYS2_ARG_CONV_EXCL='*' python - "$PORT" "$cmd" <<'PYEOF'
-import socket, sys
+  MSYS2_ARG_CONV_EXCL='*' python - "$PORT" "$cmd" <<'MONEOF'
+import socket, sys, time
 port = int(sys.argv[1]); cmd = sys.argv[2].encode() + b"\n"
-s = socket.create_connection(("127.0.0.1", port), timeout=5)
-s.sendall(cmd)
-data = b""
-s.settimeout(1.0)
 try:
-    while True:
-        chunk = s.recv(4096)
-        if not chunk: break
-        data += chunk
-        if b"(qemu)" in data: break
+    s = socket.create_connection(("127.0.0.1", port), timeout=5)
+except OSError as e:
+    sys.stderr.write("monitor connect failed: %s\n" % e)
+    sys.exit(1)
+s.settimeout(1.0)
+time.sleep(0.4)
+try:
+    s.recv(65536)
 except Exception:
     pass
-sys.stdout.write(data.decode("utf-8", "replace"))
-PYEOF
+s.sendall(cmd)
+time.sleep(0.8)
+try:
+    while True:
+        if not s.recv(65536):
+            break
+except Exception:
+    pass
+s.close()
+MONEOF
 }
 
 ppm_to_png() {
@@ -130,10 +141,13 @@ cmd_shot() {
   local out="$1" ppm
   ppm="${out%.png}.ppm"
   mkdir -p "$(dirname "$out")"
-  mon "screendump $ppm" >/dev/null
-  sleep 0.3
-  ppm_to_png "$ppm" "$out"
-  rm -f "$ppm"
+  local tmpppm="C:/Users/Lab/win98_shot.ppm"
+  rm -f "$tmpppm"
+  mon "screendump $tmpppm" >/dev/null
+  local i=0
+  while [ "$i" -lt 24 ] && [ ! -s "$tmpppm" ]; do sleep 0.25; i=$((i + 1)); done
+  ppm_to_png "$tmpppm" "$out"
+  rm -f "$tmpppm"
 }
 
 cmd_e2e() {
