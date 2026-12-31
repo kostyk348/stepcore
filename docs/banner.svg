@@ -1,39 +1,29 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320">
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0b0f14"/>
-      <stop offset="1" stop-color="#111a24"/>
-    </linearGradient>
-    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#4cc9f0"/>
-      <stop offset="1" stop-color="#7bd88f"/>
-    </linearGradient>
-  </defs>
-  <rect width="1280" height="320" fill="url(#bg)"/>
-  <rect x="0" y="0" width="1280" height="6" fill="url(#accent)"/>
-  <text x="64" y="96" font-family="DejaVu Sans, sans-serif" font-weight="bold" font-size="64" fill="#eaf2f8">StepCore</text>
-  <text x="64" y="132" font-family="DejaVu Sans, sans-serif" font-size="21" fill="#9fb3c8">deterministic step cores · effects as data · budgets, not taste</text>
-
-  <g font-family="DejaVu Sans Mono, monospace" font-size="17" fill="#cfe3f2">
-    <rect x="64" y="168" width="250" height="48" rx="8" fill="#16212d" stroke="#2b3f54"/>
-    <text x="82" y="198">apps · hello-step</text>
-
-    <rect x="334" y="168" width="250" height="48" rx="8" fill="#16212d" stroke="#2b3f54"/>
-    <text x="352" y="198">apps · kilo, 2048</text>
-
-    <rect x="64" y="232" width="520" height="48" rx="8" fill="#16212d" stroke="#2b3f54"/>
-    <text x="82" y="262">runtime · step machine + POSIX machine + policy + replay</text>
-
-    <rect x="614" y="168" width="280" height="112" rx="8" fill="#16212d" stroke="#2b3f54"/>
-    <text x="632" y="198">wasm MVP interpreter</text>
-    <text x="632" y="222" fill="#7f95aa">zero deps · suspend/resume</text>
-    <text x="632" y="246" fill="#7f95aa">snapshot-ready call stack</text>
-
-    <rect x="924" y="168" width="292" height="112" rx="8" fill="#16212d" stroke="#2b3f54"/>
-    <text x="942" y="198">headless host CLI</text>
-    <text x="942" y="222" fill="#7f95aa">run · replay · budget · demo</text>
-    <text x="942" y="246" fill="#7f95aa">capability-checked effects</text>
-  </g>
-
-  <text x="64" y="302" font-family="DejaVu Sans, sans-serif" font-size="15" fill="#6f859a">github.com/kostyk348/stepcore · ABI 1.0 · MIT</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 320" width="1280" height="320" role="img" aria-label="stepcore">
+<title>stepcore</title>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#070b10"/><stop offset="1" stop-color="#0b1520"/></linearGradient>
+<pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse"><path d="M40 0 L0 0 0 40" fill="none" stroke="#1c2a38" stroke-width="1" opacity="0.45"/></pattern>
+<linearGradient id="fade" x1="0" y1="0" x2="1" y2="0"><stop offset="0" stop-color="#46f2a0" stop-opacity="0.85"/><stop offset="1" stop-color="#46f2a0" stop-opacity="0"/></linearGradient>
+<clipPath id="bannerclip"><rect width="1280" height="320" rx="16"/></clipPath>
+</defs>
+<g clip-path="url(#bannerclip)">
+<rect width="1280" height="320" fill="url(#bg)"/>
+<rect width="1280" height="320" fill="url(#grid)"/>
+<rect x="0" y="0" width="6" height="320" fill="#46f2a0"/>
+<rect x="6" y="316" width="1274" height="2" fill="url(#fade)"/>
+<rect x="1112" y="88" width="112" height="112" rx="26" fill="#0d141c" stroke="#1c2a38" stroke-width="1.5"/>
+<g transform="translate(1128 104) scale(1.5)"><defs><linearGradient id="scbg" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#121e2a"/><stop offset="1" stop-color="#070b10"/></linearGradient><radialGradient id="scgl" cx="0.5" cy="0.42" r="0.6"><stop offset="0" stop-color="#46f2a0" stop-opacity="0.26"/><stop offset="1" stop-color="#46f2a0" stop-opacity="0"/></radialGradient></defs><rect width="64" height="64" rx="14" fill="url(#scbg)"/><rect width="64" height="64" rx="14" fill="url(#scgl)"/><path d="M7 12 Q7 7 12 7 H52 Q57 7 57 12" fill="none" stroke="#ffffff" stroke-opacity="0.12" stroke-width="1.2"/><g fill="none" stroke="#46f2a0" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"><path d="M7 54 H19 V43 H31 V32 H43 V21 H57"/><circle cx="25" cy="36.5" r="4.4" fill="#070b10"/><circle cx="25" cy="36.5" r="2.2" fill="#46f2a0" stroke="none"/><path d="M46 15 H56" opacity="0.5"/><path d="M49 12 V18 M53 12 V18" opacity="0.5"/></g></g>
+<text x="64" y="66" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="13" letter-spacing="3" fill="#7d92a3">BLOOD · ZERO DEPS · AGENT TOOLBOX</text>
+<text x="64" y="158" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="56" font-weight="700" fill="#e8f1f2">stepcore</text>
+<text x="64" y="206" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="19" fill="#7d92a3">deterministic step + effects platform · Wasm AOT · gfx2d · libc shim</text>
+<rect x="64" y="240" width="62" height="30" rx="15" fill="#0d141c" stroke="#46f2a0" stroke-width="1.5"/>
+<text x="78" y="260" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#46f2a0">rust</text>
+<rect x="138" y="240" width="62" height="30" rx="15" fill="#0d141c" stroke="#46f2a0" stroke-width="1.5"/>
+<text x="152" y="260" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#46f2a0">wasm</text>
+<rect x="212" y="240" width="53" height="30" rx="15" fill="#0d141c" stroke="#46f2a0" stroke-width="1.5"/>
+<text x="226" y="260" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#46f2a0">aot</text>
+<rect x="277" y="240" width="137" height="30" rx="15" fill="#0d141c" stroke="#46f2a0" stroke-width="1.5"/>
+<text x="291" y="260" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="14" fill="#46f2a0">deterministic</text>
+<text x="1216" y="292" text-anchor="end" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="12" fill="#7d92a3">v0.9.1</text>
+</g>
 </svg>

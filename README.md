@@ -4,7 +4,7 @@
 
 **English** · [Русский](README.ru.md)
 
-![banner](docs/banner.png)
+<p align="center"><img src="docs/banner.svg" alt="stepcore" width="100%"></p>
 
 [![tests](docs/badge-tests.svg)](#tests-and-proof)
 [![version](docs/badge-version.svg)](CHANGELOG.md)
