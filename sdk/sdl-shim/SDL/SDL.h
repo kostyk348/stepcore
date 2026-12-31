@@ -4,10 +4,11 @@
  * guest memory, SDL_Flip converts it to RGBA8 and presents it through
  * SC_GFX_CREATE_TEXTURE + SC_GFX_FRAME (docs/ABI.md section 7, kinds 10..13).
  *
- * Supported: video 16bpp surface, Flip/UpdateRect, FillRect, MapRGB,
- * BlitSurface, Lock/Unlock, keyboard events + SDL_GetKeyState, SDL_GetTicks,
- * SDL_Delay.  Not supported: audio, joystick, CD, threads, GL, palettes for
- * 8bpp modes, mouse. */
+ * Supported: video 16bpp (RGB565) or 8bpp paletted surfaces (palette applied
+ * at Flip), CreateRGBSurface/RGB surface 8bpp, SetColors, Flip/UpdateRect,
+ * FillRect, MapRGB, BlitSurface, Lock/Unlock, keyboard events (KEYDOWN and
+ * KEYUP) + SDL_GetKeyState, SDL_GetTicks, SDL_Delay.
+ * Not supported: audio, joystick, CD, threads, GL, mouse, 32bpp. */
 #ifndef _SC_SDL_H
 #define _SC_SDL_H
 
@@ -195,6 +196,9 @@ const char *SDL_GetError(void);
 
 SDL_Surface *SDL_SetVideoMode(int width, int height, int bpp, Uint32 flags);
 int SDL_Flip(SDL_Surface *screen);
+SDL_Surface *SDL_CreateRGBSurface(Uint32 flags, int width, int height, int depth,
+                                  Uint32 Rmask, Uint32 Gmask, Uint32 Bmask, Uint32 Amask);
+void SDL_WM_SetIcon(SDL_Surface *icon, Uint8 *mask);
 void SDL_UpdateRect(SDL_Surface *screen, Sint32 x, Sint32 y, Uint32 w, Uint32 h);
 void SDL_UpdateRects(SDL_Surface *screen, int numrects, SDL_Rect *rects);
 int SDL_SetColors(SDL_Surface *screen, SDL_Color *colors, int firstcolor, int ncolors);

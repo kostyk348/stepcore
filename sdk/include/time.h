@@ -24,6 +24,7 @@ struct timespec {
 struct timeval;
 
 time_t time(time_t *tloc);
+clock_t clock(void);
 int gettimeofday(struct timeval *tv, void *tz);
 
 #ifdef __cplusplus

@@ -20,6 +20,7 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 #include <signal.h>
+#include <setjmp.h>
 #include <fcntl.h>
 #include <sys/select.h>
 
@@ -430,6 +431,30 @@ int strncmp(const char *a, const char *b, size_t n) {
         unsigned char cb = (unsigned char)b[i];
         if (ca != cb) return (int)ca - (int)cb;
         if (ca == 0) return 0;
+    }
+    return 0;
+}
+
+static int shim_lower(int c) {
+    return (c >= 'A' && c <= 'Z') ? c + ('a' - 'A') : c;
+}
+
+int strcasecmp(const char *a, const char *b) {
+    for (;; a++, b++) {
+        int ca = shim_lower((unsigned char)*a);
+        int cb = shim_lower((unsigned char)*b);
+        if (ca != cb) return ca - cb;
+        if (!ca) return 0;
+    }
+}
+
+int strncasecmp(const char *a, const char *b, size_t n) {
+    size_t i;
+    for (i = 0; i < n; i++) {
+        int ca = shim_lower((unsigned char)a[i]);
+        int cb = shim_lower((unsigned char)b[i]);
+        if (ca != cb) return ca - cb;
+        if (!ca) return 0;
     }
     return 0;
 }
@@ -889,6 +914,38 @@ int rand(void) {
     }
     rng_state = rng_state * 1103515245u + 12345u;
     return (int)((rng_state >> 1) & 0x7fffffffu);
+}
+
+/* getenv: the sandbox has no environment; HOME is reported as a path that
+ * lies outside the sandbox (absolute) so config files under $HOME are
+ * denied by the capability policy and programs fall back to defaults. */
+char *getenv(const char *name) {
+    if (name && strcmp(name, "HOME") == 0) return (char *)"/home/stepcore";
+    return NULL;
+}
+
+/* ------------------------------------------------------------------ */
+/* setjmp / longjmp (see setjmp.h: longjmp is unsupported)            */
+/* ------------------------------------------------------------------ */
+int setjmp(jmp_buf env) {
+    (void)env;
+    return 0;
+}
+
+void longjmp(jmp_buf env, int val) {
+    (void)env;
+    (void)val;
+    fprintf(stderr, "longjmp: not supported by this runtime (process exits)\n");
+    exit(99);
+}
+
+/* mkdir: directories cannot be created through the effects ABI (files are
+ * created by FS_WRITE; missing parents are made by the host). Fails cleanly. */
+int mkdir(const char *path, mode_t mode) {
+    (void)path;
+    (void)mode;
+    errno = EACCES;
+    return -1;
 }
 
 /* ------------------------------------------------------------------ */
@@ -1693,6 +1750,12 @@ time_t time(time_t *tloc) {
     s = (time_t)(us / 1000000LL);
     if (tloc) *tloc = s;
     return s;
+}
+
+clock_t clock(void) {
+    int64_t us = shim_now_us();
+    if (us < 0) return (clock_t)-1;
+    return (clock_t)us;
 }
 
 int gettimeofday(struct timeval *tv, void *tz) {

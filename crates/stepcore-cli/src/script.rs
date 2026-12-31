@@ -108,6 +108,13 @@ pub fn key_to_bytes(name: &str) -> Option<Vec<u8>> {
         "del" => Some(b"\x1b[3~".to_vec()),
         "pgup" => Some(b"\x1b[5~".to_vec()),
         "pgdn" => Some(b"\x1b[6~".to_vec()),
+        // SDL-only control keys (bytes 0x80..0x85 are decoded by sdk/sdl-shim)
+        "lctrl" => Some(vec![0x80]),
+        "rctrl" => Some(vec![0x81]),
+        "lshift" => Some(vec![0x82]),
+        "rshift" => Some(vec![0x83]),
+        "lalt" => Some(vec![0x84]),
+        "ralt" => Some(vec![0x85]),
         _ => {
             let u = unescape(n).ok()?;
             if u.len() == 1 {

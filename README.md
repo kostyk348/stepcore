@@ -4,10 +4,10 @@
 
 ![banner](docs/banner.png)
 
-[![tests](https://img.shields.io/badge/tests-132%20rust%20%2B%2025%20demo%20%2B%2072%20conformance-brightgreen)](#tests-and-proof)
-[![version](https://img.shields.io/badge/version-0.6.0-blue)](CHANGELOG.md)
-[![license](https://img.shields.io/badge/license-MIT-green)](LICENSE)
-[![platform](https://img.shields.io/badge/platform-headless%20linux%20%2F%20wasm32-lightgrey)](#what-is-in-the-box)
+[![tests](docs/badge-tests.svg)](#tests-and-proof)
+[![version](docs/badge-version.svg)](CHANGELOG.md)
+[![license](docs/badge-license.svg)](LICENSE)
+[![platform](docs/badge-platform.svg)](#what-is-in-the-box)
 
 StepCore is a deterministic application platform that grows out of the owner's architecture
 map «Бюджетируемая платформа step + эффекты» (v0.1, 2026-12-28, see

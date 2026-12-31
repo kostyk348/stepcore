@@ -33,6 +33,8 @@ double strtod(const char *s, char **endptr);
 int rand(void);
 void srand(unsigned int seed);
 
+char *getenv(const char *name);
+
 void qsort(void *base, size_t nmemb, size_t size,
            int (*compar)(const void *, const void *));
 
